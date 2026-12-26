@@ -2,6 +2,7 @@
 # Build MacPTTT.app — ต้องมี Xcode หรือ Command Line Tools (xcode-select --install)
 #   ./build.sh            build สำหรับเครื่องนี้
 #   ./build.sh --install  build + ติดตั้งลง /Applications + เปิดแอป
+#   ./build.sh --transcribe  build ./transcribe (ทดสอบ VISAI OpenSpeech กับไฟล์ WAV)
 #   ./build.sh --dist     build universal (Apple Silicon + Intel) + สร้าง dist/MacPTTT-<version>.dmg
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -10,6 +11,31 @@ MODE="${1:-}"
 NAME="MacPTTT"
 MIN_OS="13.0"
 
+# ONNX Runtime (MIT) สำหรับ VISAI OpenSpeech — ดาวน์โหลดครั้งแรกครั้งเดียวไว้ใน vendor/
+ORT_VERSION="1.23.2"
+ORT_SHA256="49ae8e3a66ccb18d98ad3fe7f5906b6d7887df8a5edd40f49eb2b14e20885809"
+ORT="vendor/onnxruntime-$ORT_VERSION"
+if [[ ! -d "$ORT" ]]; then
+    echo "Downloading ONNX Runtime $ORT_VERSION…"
+    rm -rf vendor/tmp
+    mkdir -p vendor/tmp
+    curl -fL --retry 3 -o vendor/tmp/ort.tgz \
+        "https://github.com/microsoft/onnxruntime/releases/download/v$ORT_VERSION/onnxruntime-osx-universal2-$ORT_VERSION.tgz"
+    echo "$ORT_SHA256  vendor/tmp/ort.tgz" | shasum -a 256 -c -
+    tar -xzf vendor/tmp/ort.tgz -C vendor/tmp
+    mv "vendor/tmp/onnxruntime-osx-universal2-$ORT_VERSION" "$ORT"
+    rm -rf vendor/tmp
+fi
+ORT_LIB="$ORT/lib/libonnxruntime.$ORT_VERSION.dylib"
+SWIFT_FLAGS=(-O -I Sources/COnnxRuntime -Xcc "-I$ORT/include")
+SOURCES=(Sources/main.swift Sources/OpenSpeech.swift)
+
+if [[ "$MODE" == "--transcribe" ]]; then
+    swiftc "${SWIFT_FLAGS[@]}" Tools/transcribe/main.swift Sources/OpenSpeech.swift -o transcribe
+    echo "Built ./transcribe  (รัน: ./transcribe ~/Library/Application\ Support/MacPTTT/OpenSpeech $ORT_LIB file.wav)"
+    exit 0
+fi
+
 # build และเซ็นในโฟลเดอร์ชั่วคราว: โฟลเดอร์ที่ sync กับ iCloud จะใส่ extended attributes
 # (FinderInfo) กลับเข้ามาที่ bundle ระหว่างเซ็น ทำให้ codesign ล้มเป็นบางครั้ง
 TMP="$(mktemp -d)"
@@ -17,22 +43,28 @@ trap 'rm -rf "$TMP"' EXIT
 APP="$TMP/$NAME.app"
 BIN="$APP/Contents/MacOS/$NAME"
 
-mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources/onnxruntime" "$APP/Contents/Frameworks"
 cp Info.plist "$APP/Contents/Info.plist"
 cp Resources/AppIcon.icns "$APP/Contents/Resources/"   # สร้างใหม่ได้ด้วย: swift Tools/make-icon.swift
+
+cp "$ORT/LICENSE" "$ORT/ThirdPartyNotices.txt" "$APP/Contents/Resources/onnxruntime/"
+LIB="$APP/Contents/Frameworks/libonnxruntime.dylib"
 
 echo "Compiling…"
 if [[ "$MODE" == "--dist" ]]; then
     for arch in arm64 x86_64; do
-        swiftc -O -target "$arch-apple-macos$MIN_OS" Sources/main.swift -o "$TMP/$NAME-$arch"
+        swiftc "${SWIFT_FLAGS[@]}" -target "$arch-apple-macos$MIN_OS" "${SOURCES[@]}" -o "$TMP/$NAME-$arch"
     done
     lipo -create "$TMP/$NAME-arm64" "$TMP/$NAME-x86_64" -output "$BIN"
+    cp "$ORT_LIB" "$LIB"
 else
-    swiftc -O -target "$(uname -m)-apple-macos$MIN_OS" Sources/main.swift -o "$BIN"
+    swiftc "${SWIFT_FLAGS[@]}" -target "$(uname -m)-apple-macos$MIN_OS" "${SOURCES[@]}" -o "$BIN"
+    lipo -thin "$(uname -m)" "$ORT_LIB" -output "$LIB"
 fi
 
 echo "Signing (ad-hoc)…"
 xattr -cr "$APP"
+codesign --force --sign - "$LIB"
 codesign --force --sign - "$APP"
 codesign --verify "$APP"
 

@@ -12,6 +12,7 @@ Push-to-talk dictation for the macOS menu bar, in Thai and English. Hold a key a
 - **Punctuation**: automatic, plus spoken commands ("comma", "new line", Thai "ย่อหน้าใหม่", "ไม้ยมก", …)
 - **Automatic language selection** between Thai and English, or a fixed language
 - **Offline by default**: on-device speech models; Apple's servers only if you turn that on for languages with no on-device model
+- **Choice of speech model**: macOS Speech, or [VISAI OpenSpeech](#visai-openspeech) for Thai and English (also on-device)
 - **Live waveform** of the microphone at the bottom-center of the screen while you speak
 - **Launches at login**
 
@@ -45,6 +46,7 @@ Menu bar icon (a speech bubble turning sound into text): outline = ready · fill
   - Right hand: Right Option, Right Command, Right Control, Right Shift
 
   If you use Fn, set System Settings → Keyboard → "Press 🌐 key to" to "Do Nothing".
+- **Speech Model**: **macOS Speech** (default) or **VISAI OpenSpeech** (see [below](#visai-openspeech)).
 - **Language**
   - **Automatic (Thai / English)**: transcribes live in the language detected last time. If its confidence is below 0.6, the recorded audio is transcribed again in the other language and the result with higher confidence wins. On-device Speech cannot run two languages at the same time, so this is done one after the other; switching languages adds a short delay.
   - **Thai** / **English (US)**: always use one language.
@@ -84,6 +86,16 @@ Some older macOS versions have no on-device model for Thai. Turn on **Language �
 - It needs an internet connection, and your voice is sent to Apple.
 - The status line shows `Cloud: Thai` while it is in use.
 
+## VISAI OpenSpeech
+[VISAI OpenSpeech](https://huggingface.co/VISAI-AI/visai-openspeech-offline-flash-preview) is an open Thai, English and Chinese model by VISAI AI (research preview). Choose **Speech Model → VISAI OpenSpeech**; MacPTTT asks before downloading the model (about 1.2 GB, once) and switches when it is ready.
+- Runs on your Mac with ONNX Runtime: no internet after the download, and no audio leaves your Mac.
+- Handles Thai mixed with English in one pass, writes numbers as digits, and needs neither the Speech Recognition permission nor a macOS dictation model.
+- Needs macOS 13.4 or later and about 1.5 GB of memory while selected.
+- Thai voice commands work. The English ones ("comma", "new line", …) are a macOS Speech feature and do not.
+- **Speech Model → Remove VISAI OpenSpeech Model…** deletes the download (`~/Library/Application Support/MacPTTT/OpenSpeech`).
+
+Credit: VISAI OpenSpeech by VISAI AI, [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/). The encoder is the original; the decoder is the int8 version [quantized by PyThaiNLP](https://huggingface.co/pythainlp/pythaiasr-visai-openspeech-offline-flash-preview-onnx).
+
 ## Build from source
 Needs Xcode or the Command Line Tools (`xcode-select --install`).
 
@@ -91,8 +103,11 @@ Needs Xcode or the Command Line Tools (`xcode-select --install`).
 ./build.sh             # build MacPTTT.app for this Mac
 ./build.sh --install   # build, install to /Applications and launch
 ./build.sh --dist      # universal build + dist/MacPTTT-<version>.dmg
+./build.sh --transcribe  # command-line tool to try VISAI OpenSpeech on WAV files
 swift Tools/make-icon.swift   # regenerate Resources/AppIcon.icns
 ```
+
+The first build downloads ONNX Runtime (MIT) into `vendor/`.
 
 > The app is ad-hoc signed, so macOS treats every rebuild as a new app. Remove MacPTTT from the Accessibility list and add it again after each rebuild.
 

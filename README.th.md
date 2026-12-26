@@ -12,6 +12,7 @@ Push-to-talk dictation บน menu bar ของ macOS รองรับภา�
 - **เครื่องหมายวรรคตอน** ใส่อัตโนมัติ และสั่งด้วยเสียงได้ เช่น "ย่อหน้าใหม่", "ไม้ยมก", "comma"
 - **เลือกภาษาอัตโนมัติ** ระหว่างไทยกับอังกฤษ หรือบังคับภาษาเดียว
 - **Offline เป็นค่าเริ่มต้น** ใช้โมเดลบนเครื่อง จะใช้เซิร์ฟเวอร์ของ Apple ก็ต่อเมื่อเปิดไว้ และเฉพาะภาษาที่ไม่มีโมเดลบนเครื่อง
+- **เลือกโมเดลเสียงได้** ระหว่าง macOS Speech กับ [VISAI OpenSpeech](#visai-openspeech) สำหรับไทยและอังกฤษ (ทำงานบนเครื่องเหมือนกัน)
 - **คลื่นเสียง** จากไมค์ขึ้นด้านล่างกลางจอขณะพูด
 - **เปิดอัตโนมัติเมื่อ login**
 
@@ -45,6 +46,7 @@ Push-to-talk dictation บน menu bar ของ macOS รองรับภา�
   - มือขวา: Right Option, Right Command, Right Control, Right Shift
 
   ถ้าใช้ Fn ให้ตั้ง System Settings → Keyboard → "Press 🌐 key to" เป็น "Do Nothing"
+- **Speech Model** — **macOS Speech** (ค่าเริ่มต้น) หรือ **VISAI OpenSpeech** (ดู[ด้านล่าง](#visai-openspeech))
 - **Language**
   - **Automatic (Thai / English)** — ถอดสดด้วยภาษาที่ตรวจพบล่าสุด ถ้า confidence < 0.6 จะถอดเสียงเดิมซ้ำด้วยอีกภาษาแล้วเลือกผลที่ confidence สูงกว่า
     (Speech บนเครื่องรันสองภาษาพร้อมกันไม่ได้ จึงต้องทำทีละรอบ เมื่อสลับภาษาจะช้าขึ้นเล็กน้อย)
@@ -85,6 +87,16 @@ macOS บางรุ่นที่เก่ากว่าไม่มีโ�
 - ต้องต่อเน็ต และเสียงจะถูกส่งไปที่ Apple
 - ระหว่างใช้งาน บรรทัดสถานะจะขึ้นว่า `Cloud: Thai`
 
+## VISAI OpenSpeech
+[VISAI OpenSpeech](https://huggingface.co/VISAI-AI/visai-openspeech-offline-flash-preview) เป็นโมเดลเปิดสำหรับไทย อังกฤษ และจีน โดย VISAI AI (research preview) เลือกที่ **Speech Model → VISAI OpenSpeech** แอปจะถามก่อนดาวน์โหลดโมเดล (ราว 1.2 GB ครั้งเดียว) แล้วสลับไปใช้ให้เมื่อพร้อม
+- รันบนเครื่องด้วย ONNX Runtime หลังดาวน์โหลดแล้วไม่ต้องต่อเน็ต และเสียงไม่ถูกส่งออกจากเครื่อง
+- ถอดไทยปนอังกฤษได้ในรอบเดียว เขียนตัวเลขเป็นเลข และไม่ต้องใช้สิทธิ์ Speech Recognition หรือโมเดล Dictation ของ macOS
+- ต้องใช้ macOS 13.4 ขึ้นไป และใช้หน่วยความจำราว 1.5 GB ขณะเลือกใช้อยู่
+- คำสั่งเสียงภาษาไทยใช้ได้ ส่วนคำสั่งภาษาอังกฤษ ("comma", "new line" ฯลฯ) เป็นความสามารถของ macOS Speech จึงใช้ไม่ได้
+- ลบโมเดลได้ที่ **Speech Model → Remove VISAI OpenSpeech Model…** (เก็บอยู่ที่ `~/Library/Application Support/MacPTTT/OpenSpeech`)
+
+เครดิต: VISAI OpenSpeech โดย VISAI AI, [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/) — encoder เป็นไฟล์ต้นฉบับ ส่วน decoder เป็นรุ่น int8 ที่ [PyThaiNLP แปลง](https://huggingface.co/pythainlp/pythaiasr-visai-openspeech-offline-flash-preview-onnx)
+
 ## Build จากซอร์สโค้ด
 ต้องมี Xcode หรือ Command Line Tools (`xcode-select --install`)
 
@@ -92,8 +104,11 @@ macOS บางรุ่นที่เก่ากว่าไม่มีโ�
 ./build.sh             # build MacPTTT.app สำหรับเครื่องนี้
 ./build.sh --install   # build + ติดตั้งลง /Applications + เปิดแอป
 ./build.sh --dist      # build universal + สร้าง dist/MacPTTT-<version>.dmg
+./build.sh --transcribe  # เครื่องมือ command line สำหรับลอง VISAI OpenSpeech กับไฟล์ WAV
 swift Tools/make-icon.swift   # สร้าง Resources/AppIcon.icns ใหม่
 ```
+
+การ build ครั้งแรกจะดาวน์โหลด ONNX Runtime (MIT) ไว้ใน `vendor/`
 
 > แอปเซ็นแบบ ad-hoc ทุกครั้งที่ build ใหม่ macOS จะมองเป็นแอปใหม่ ต้องลบ MacPTTT ออกจากรายการ Accessibility แล้วเพิ่มใหม่
 

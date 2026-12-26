@@ -1,0 +1,5 @@
+// C API ของ ONNX Runtime — onnxruntime_c_api.h มาจาก vendor/ (build.sh ดาวน์โหลดให้)
+module COnnxRuntime {
+    header "shim.h"
+    export *
+}
