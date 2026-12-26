@@ -16,7 +16,7 @@ ORT_VERSION="1.23.2"
 ORT_SHA256="49ae8e3a66ccb18d98ad3fe7f5906b6d7887df8a5edd40f49eb2b14e20885809"
 ORT="vendor/onnxruntime-$ORT_VERSION"
 if [[ ! -d "$ORT" ]]; then
-    echo "Downloading ONNX Runtime $ORT_VERSION…"
+    echo "Downloading ONNX Runtime ${ORT_VERSION}…"
     rm -rf vendor/tmp
     mkdir -p vendor/tmp
     curl -fL --retry 3 -o vendor/tmp/ort.tgz \
