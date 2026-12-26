@@ -482,6 +482,7 @@ final class Dictator {
         let bufferSize = AVAudioFrameCount(format.sampleRate * 0.1)
 
         input.removeTap(onBus: 0)
+        #if MACOS_27_SDK // ตั้งโดย build.sh — SDK รุ่นเก่ากว่าไม่มี API นี้
         if #available(macOS 27.0, *) {
             // API ใหม่ (NS_REFINED_FOR_SWIFT) ถูก import เป็น throws โดยช่อง error เป็น ()
             do {
@@ -495,6 +496,9 @@ final class Dictator {
         } else {
             input.installTap(onBus: 0, bufferSize: bufferSize, format: format, block: tap)
         }
+        #else
+        input.installTap(onBus: 0, bufferSize: bufferSize, format: format, block: tap)
+        #endif
 
         engine.prepare()
         do {

@@ -28,6 +28,9 @@ if [[ ! -d "$ORT" ]]; then
 fi
 ORT_LIB="$ORT/lib/libonnxruntime.$ORT_VERSION.dylib"
 SWIFT_FLAGS=(-O -I Sources/COnnxRuntime -Xcc "-I$ORT/include")
+# installTap แบบใหม่มีเฉพาะใน SDK ของ macOS 27 ขึ้นไป
+SDK_VERSION="$(xcrun --sdk macosx --show-sdk-version)"
+if [[ "${SDK_VERSION%%.*}" -ge 27 ]]; then SWIFT_FLAGS+=(-D MACOS_27_SDK); fi
 SOURCES=(Sources/main.swift Sources/OpenSpeech.swift)
 
 if [[ "$MODE" == "--transcribe" ]]; then
