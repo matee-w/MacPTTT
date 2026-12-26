@@ -15,9 +15,9 @@ import ServiceManagement
 enum Config {
     /// รอผลลัพธ์สุดท้ายหลังปล่อยปุ่มนานสุดกี่วินาที (ต่อหนึ่งรอบการถอดความ)
     static let finalResultTimeout: TimeInterval = 2.0
-    /// OpenSpeech: รอผลสุดท้ายได้นานกว่า (อาจต้องโหลดโมเดลก่อน) · เว้นช่วงถอดระหว่างพูดอย่างน้อยเท่านี้
+    /// OpenSpeech: รอผลสุดท้ายได้นานกว่า (อาจต้องโหลดโมเดลก่อน) · ระหว่างพูดเริ่มถอดรอบใหม่ทุกช่วงนี้ (ข้ามถ้ารอบก่อนยังไม่เสร็จ)
     static let openSpeechTimeout: TimeInterval = 30
-    static let openSpeechPartialInterval: TimeInterval = 0.6
+    static let openSpeechPartialInterval: TimeInterval = 0.2
     /// โหมดอัตโนมัติ: ถ้าภาษาแรกได้ confidence ≥ ค่านี้ ใช้ผลนั้นทันทีโดยไม่ลองภาษาอื่น
     static let autoAcceptConfidence = 0.6
     /// คืนค่า clipboard เดิมหลังวางข้อความ (วินาที)
@@ -1042,26 +1042,32 @@ protocol TextOutput {
 /// ถ้าหยุดพูดนานพอ จะพิมพ์คำสุดท้ายด้วย · ตอนจบเทียบกับผลสุดท้ายแล้วแก้เฉพาะส่วนที่ต่าง
 final class LiveTyper {
     static let pauseCommitDelay: TimeInterval = 0.8
-    /// OpenSpeech ส่งผลห่างกว่า Speech — ต้องรอนานขึ้นจึงจะแน่ใจว่าหยุดพูดแล้ว
-    static let openSpeechPauseCommitDelay: TimeInterval = 1.6
 
     private let output: TextOutput
     private(set) var typed = ""
     private var previous = ""
+    private var lastCommit = Date()
     private var pauseWork: DispatchWorkItem?
 
-    private let pauseDelay: TimeInterval
+    /// OpenSpeech ใส่และถอนเว้นวรรคไปมาระหว่างพูด — ไม่นับว่าข้อความเปลี่ยน
+    private let ignoresSpacing: Bool
 
-    init(output: TextOutput, pauseDelay: TimeInterval = LiveTyper.pauseCommitDelay) {
+    init(output: TextOutput, ignoresSpacing: Bool = false) {
         self.output = output
-        self.pauseDelay = pauseDelay
+        self.ignoresSpacing = ignoresSpacing
     }
 
     func update(text: String, boundaries: [Int]) {
         defer { previous = text }
         pauseWork?.cancel()
-        let agree = LiveTyper.commonPrefixCount(previous, text)
-        if let cut = boundaries.last(where: { $0 <= agree }), cut > 0 {
+        let agree = ignoresSpacing ? LiveTyper.commonPrefixIgnoringSpaces(previous, text).1
+            : LiveTyper.commonPrefixCount(previous, text)
+        var stableEnd = boundaries.last { $0 <= agree }
+        // คำกลางประโยคที่โมเดลเดาสลับไปมาทำให้ส่วนหลังไม่ขึ้นเลย — ค้างนานเกินไปให้พิมพ์ไปก่อน แล้วแก้ทีหลัง
+        if ignoresSpacing, boundaries.count > 1, Date().timeIntervalSince(lastCommit) > LiveTyper.maxStall {
+            stableEnd = max(stableEnd ?? 0, boundaries[boundaries.count - 2])
+        }
+        if let cut = stableEnd, cut > 0 {
             var stable = String(text.prefix(cut))
             // ท้ายข้อความอาจเป็นคำสั่งเสียงที่ยังพูดไม่จบ (เช่น "เปิดวง…") — รอก่อน
             stable.removeLast(VoiceCommands.pendingSuffix(stable))
@@ -1069,30 +1075,43 @@ final class LiveTyper {
         }
         let work = DispatchWorkItem { [weak self] in self?.commit(VoiceCommands.apply(text)) }
         pauseWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + pauseDelay, execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + LiveTyper.pauseCommitDelay, execute: work)
     }
 
     /// แก้ส่วนท้ายระหว่างพูดได้ไม่เกินกี่ตัวอักษร (เช่น "ไม้" → "ไม้ยมก" = ๆ)
     static let maxLiveCorrection = 12
+    /// OpenSpeech ถอดใหม่ทั้งประโยคทุกรอบ จึงแก้คำต้นๆ ได้ — ถ้าไม่ยอมแก้ไกลพอ ข้อความจะหยุดขึ้นจนปล่อยปุ่ม
+    static let maxLiveCorrectionWhole = 80
+    static let maxStall: TimeInterval = 1.0
 
     /// พิมพ์ส่วนที่เพิ่ม — ถ้าท้ายที่พิมพ์ไปแล้วไม่ตรง (สั้นๆ) ลบแล้วพิมพ์ใหม่ ไม่ต้องรอปล่อยปุ่ม
-    private func commit(_ stable: String) {
+    private func commit(_ text: String) {
+        let stable = keepingTypedSpaces(text)
         let keep = LiveTyper.commonPrefixCount(typed, stable)
         guard stable.count > keep else { return }
         let wrong = typed.count - keep
         if wrong > 0 {
-            guard wrong <= LiveTyper.maxLiveCorrection else { return } // ต่างมาก — รอผลสุดท้าย
+            guard wrong <= (ignoresSpacing ? LiveTyper.maxLiveCorrectionWhole : LiveTyper.maxLiveCorrection) else { return } // ต่างมาก — รอผลสุดท้าย
             output.deleteBackward(String(typed.dropFirst(keep)).unicodeScalars.count)
         }
         output.type(String(stable.dropFirst(keep)))
         typed = stable
+        lastCommit = Date()
     }
 
-    func finish(_ final: String) {
+    /// คงเว้นวรรคแบบที่พิมพ์ไปแล้ว เพื่อไม่ต้องลบแล้วพิมพ์ใหม่เพียงเพราะเว้นวรรคต่างกัน
+    private func keepingTypedSpaces(_ text: String) -> String {
+        guard ignoresSpacing else { return text }
+        let (a, b) = LiveTyper.commonPrefixIgnoringSpaces(typed, text)
+        return String(typed.prefix(a)) + String(text.dropFirst(b))
+    }
+
+    func finish(_ text: String) {
         pauseWork?.cancel()
         pauseWork = nil
         // ผลสุดท้ายว่าง (เช่น error/timeout) — เก็บสิ่งที่พิมพ์ไว้ ไม่ลบทิ้ง
-        guard !final.isEmpty else { return }
+        guard !text.isEmpty else { return }
+        let final = keepingTypedSpaces(text)
         let keep = LiveTyper.commonPrefixCount(typed, final)
         // Backspace ใน macOS (และเบราว์เซอร์) ลบภาษาไทยทีละ Unicode scalar — สระ/วรรณยุกต์ทีละตัว
         // จึงต้องนับเป็น scalar ไม่ใช่ Character
@@ -1104,6 +1123,19 @@ final class LiveTyper {
     }
 
     func cancel() { pauseWork?.cancel(); pauseWork = nil }
+
+    /// ความยาวส่วนต้นที่ตรงกันโดยไม่สนเว้นวรรค นับในแต่ละข้อความ
+    static func commonPrefixIgnoringSpaces(_ a: String, _ b: String) -> (Int, Int) {
+        let x = Array(a), y = Array(b)
+        var i = 0, j = 0
+        while true {
+            if i < x.count, j < y.count, x[i] == y[j] { i += 1; j += 1; continue }
+            // เว้นวรรคที่มีข้างเดียว — ข้ามเฉพาะเมื่อตัวถัดไปตรงกัน หรืออีกข้อความจบแล้ว
+            if i < x.count, x[i] == " ", j == y.count || (i + 1 < x.count && x[i + 1] == y[j]) { i += 1; continue }
+            if j < y.count, y[j] == " ", i < x.count, j + 1 < y.count, y[j + 1] == x[i] { j += 1; continue }
+            return (i, j)
+        }
+    }
 
     static func commonPrefixCount(_ a: String, _ b: String) -> Int {
         var n = 0
@@ -1718,9 +1750,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         pressedAt = Date()
         pressToken += 1
         typer = Settings.typeWhileSpeaking ? LiveTyper(
-            output: KeyboardOutput(),
-            pauseDelay: Settings.engine == .openSpeech ? LiveTyper.openSpeechPauseCommitDelay : LiveTyper.pauseCommitDelay
-        ) : nil
+            output: KeyboardOutput(), ignoresSpacing: Settings.engine == .openSpeech) : nil
         if dictator.start() {
             // แสดงผลหลังกดค้างครู่หนึ่ง — ไม่กะพริบตอนใช้ปุ่มเป็นคีย์ลัด
             let token = pressToken
