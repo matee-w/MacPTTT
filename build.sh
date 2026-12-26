@@ -94,7 +94,8 @@ case "$MODE" in
     ln -s /Applications "$STAGE/Applications"
     cp INSTALL.txt "$STAGE/READ ME FIRST.txt"
     rm -f "$DMG"
-    if diskutil image create from --help >/dev/null 2>&1; then   # macOS 27+ (hdiutil deprecated)
+    # macOS 27+ (hdiutil deprecated) · รุ่นก่อนหน้ามีคำสั่งนี้แต่ยังไม่มี --volumeName
+    if [[ "$(diskutil image create from --help 2>&1 || true)" == *--volumeName* ]]; then
         diskutil image create from --format UDZO --volumeName "$NAME $VERSION" "$STAGE" "$DMG" >/dev/null
     else
         hdiutil create -volname "$NAME $VERSION" -srcfolder "$STAGE" -format UDZO -ov "$DMG" >/dev/null
