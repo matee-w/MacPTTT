@@ -81,19 +81,32 @@ final class OrtTensor {
 
     /// ค่าแรกของ tensor ชนิด int64
     func firstInt() throws -> Int { Int(try pointer().load(as: Int64.self)) }
+
+    /// ค่า int64 / float ตัวแรกๆ ตามจำนวนที่ระบุ
+    func ints(_ count: Int) throws -> [Int] {
+        let p = try pointer().assumingMemoryBound(to: Int64.self)
+        return (0..<count).map { Int(p[$0]) }
+    }
+    func floats(_ range: Range<Int>) throws -> [Float] {
+        let p = try pointer().assumingMemoryBound(to: Float.self)
+        return Array(UnsafeBufferPointer(start: p + range.lowerBound, count: range.count))
+    }
 }
 
 final class OrtSession {
     private let rt: OrtRuntime
     private let session: OpaquePointer
 
-    init(_ rt: OrtRuntime, path: String, threads: Int) throws {
+    init(_ rt: OrtRuntime, path: String, threads: Int, spinning: Bool = true) throws {
         self.rt = rt
         var options: OpaquePointer?
         try rt.check(rt.api.pointee.CreateSessionOptions(&options))
         defer { rt.api.pointee.ReleaseSessionOptions(options) }
         try rt.check(rt.api.pointee.SetIntraOpNumThreads(options, Int32(threads)))
         try rt.check(rt.api.pointee.SetSessionGraphOptimizationLevel(options, ORT_ENABLE_ALL))
+        if !spinning { // thread ที่ว่างให้หลับ ไม่วนรองาน — ประหยัด CPU เมื่อรันถี่ๆ
+            try rt.check(rt.api.pointee.AddSessionConfigEntry(options, "session.intra_op.allow_spinning", "0"))
+        }
         var s: OpaquePointer?
         try rt.check(rt.api.pointee.CreateSession(rt.env, path, options, &s))
         session = s!
@@ -234,7 +247,7 @@ final class OpenSpeechModel {
         decoder = try OrtSession(rt, path: path(Self.files.decoder), threads: threads)
     }
 
-    private static func prompt(_ o: OpenSpeechOptions) -> [Int] {
+    static func prompt(_ o: OpenSpeechOptions) -> [Int] {
         let language: [Int]
         switch o.language {
         case "th": language = [18]
@@ -327,7 +340,7 @@ enum OpenSpeechAudio {
     }
 }
 
-/// สะสมเสียงของการพูดหนึ่งครั้ง · ถอดซ้ำเฉพาะช่วงท้าย (≤ 30 วินาที) ส่วนก่อนหน้านั้นถอดครั้งเดียวแล้วเก็บข้อความไว้
+/// สะสมเสียงของการพูดหนึ่งครั้ง · ถอดซ้ำเฉพาะช่วงท้าย (≤ 30 วินาที) เสียงยาวแบ่งถอดทีละช่วง
 /// append เรียกจาก thread ใดก็ได้ · transcribe ต้องเรียกทีละครั้ง (คิวเดียว)
 final class OpenSpeechUtterance {
     private let options: OpenSpeechOptions
@@ -362,5 +375,217 @@ final class OpenSpeechUtterance {
         if b.text.isEmpty { return a }
         let offset = a.text.count + 1
         return (a.text + " " + b.text, a.boundaries + [a.text.count, offset] + b.boundaries.map { $0 + offset })
+    }
+}
+
+// MARK: - Streaming model
+
+/// รุ่น streaming (https://huggingface.co/VISAI-AI/visai-openspeech-streaming-flash-preview)
+/// ประมวลผลเสียงแต่ละช่วง 0.4 วินาทีครั้งเดียว และไม่แก้คำที่ออกมาแล้ว — ใช้พิมพ์ขณะพูด
+/// ขั้นตอนตาม DecSession ใน speech_server/stream.py ของ visai-openspeech-inference-server (Apache 2.0)
+final class OpenSpeechStreamingModel {
+    static let files = (frontend: "frontend.fp32.onnx", encoder: "encoder_chunk_c5.int8.onnx",
+                        cross: "dec_stream_cross.int8.onnx", decoder: "dec_stream_step.int8.onnx",
+                        tokenizer: "tokenizer.model")
+
+    fileprivate let rt: OrtRuntime
+    fileprivate let frontend, encoder, cross, decoder: OrtSession
+    fileprivate let tokenizer: OpenSpeechTokenizer
+
+    init(directory: URL, runtimeLibrary: String, threads: Int) throws {
+        func path(_ name: String) -> String { directory.appendingPathComponent(name).path }
+        tokenizer = try OpenSpeechTokenizer(contentsOf: directory.appendingPathComponent(Self.files.tokenizer))
+        rt = try OrtRuntime(libraryPath: runtimeLibrary)
+        frontend = try OrtSession(rt, path: path(Self.files.frontend), threads: 1)
+        encoder = try OrtSession(rt, path: path(Self.files.encoder), threads: threads, spinning: false)
+        cross = try OrtSession(rt, path: path(Self.files.cross), threads: 1)
+        decoder = try OrtSession(rt, path: path(Self.files.decoder), threads: threads, spinning: false)
+    }
+}
+
+/// การพูดหนึ่งครั้ง — เรียกจากคิวเดียวเท่านั้น
+final class OpenSpeechStream {
+    private static let mels = 80, hop = 160, halfWindow = 256
+    private static let chunkMels = 40                 // 0.4 วินาที = 5 encoder frame
+    private static let layers = 6, heads = 12, headDim = 64
+    private static let maxPromptPos = 64, lastPosition = 575, maxTokens = 448
+    private static let eot = 3, wait = 37
+    private static let endpointFrames = 8             // เงียบ 0.64 วินาที = จบประโยค
+    private static let maxSegmentFrames = 375         // 30 วินาที
+    private static let restartFrames = 4500           // 6 นาที: เริ่ม encoder ใหม่เมื่อจบประโยค (ตำแหน่งยาวเกินไม่แม่น)
+    private static let stateShapes: [(String, [Int64])] = [
+        ("sub0", [1, 1, 1, 80]), ("sub1", [1, 256, 1, 40]), ("sub2", [1, 256, 1, 20]),
+        ("k_cache", [18, 1, 12, 70, 64]), ("v_cache", [18, 1, 12, 70, 64]), ("kv_len", []), ("conv", [18, 1, 4, 768]),
+    ]
+    private static let encoderOutputs = ["enc", "ctc_ids", "n_out"] + stateShapes.map { "new_" + $0.0 }
+    private static let pastNames = ["k", "v"].flatMap { n in (0..<layers).map { "past_\(n)\($0)" } }
+    private static let crossNames = ["k", "v"].flatMap { n in (0..<layers).map { "cross_\(n)\($0)" } }
+    private static let decoderOutputs = ["next_ids"] + ["k", "v"].flatMap { n in (0..<layers).map { "present_\(n)\($0)" } }
+
+    private let model: OpenSpeechStreamingModel
+    private let prompt: [Int]
+
+    // mel: เก็บเสียงเฉพาะส่วนที่ frame ถัดไปยังต้องใช้
+    private var samples: [Float] = []
+    private var firstSample = 0
+    private var sampleCount = 0
+    private var melCount = 0
+    private var pendingMels: [Float] = []
+
+    // encoder
+    private var state: [(String, OrtTensor)] = []
+    private var position = 0
+
+    // decoder ของประโยคปัจจุบัน
+    private var crossValues: [[Float]] = []           // ต่อ (k/v, layer, head)
+    private var past: [OrtTensor] = []
+    private var history: [Int] = []
+    private var decoderPosition = 0
+    private var tokens: [Int] = []
+    private var segmentFrames = 0
+    private var blankRun = 0
+    private var heardSpeech = false
+    private var closedText = ""
+
+    init(model: OpenSpeechStreamingModel, options: OpenSpeechOptions) throws {
+        self.model = model
+        prompt = OpenSpeechModel.prompt(options)
+        try resetEncoder()
+        try resetDecoder()
+    }
+
+    /// ข้อความทั้งหมดถึงตอนนี้ — มีแต่ต่อท้าย ไม่แก้ของเดิม
+    var text: String {
+        var open = model.tokenizer.decode(tokens).text
+        while open.last == "\u{FFFD}" { open.removeLast() } // ตัวอักษรที่ยังมาไม่ครบ byte
+        open.unicodeScalars.removeAll { (0x4E00...0x9FFF).contains($0.value) } // เสียงสั้นมากบางครั้งได้อักษรจีน
+        return closedText.isEmpty ? open : open.isEmpty ? closedText : closedText + " " + open
+    }
+
+    func feed(_ audio: [Float]) throws {
+        samples += audio
+        sampleCount += audio.count
+        guard sampleCount >= Self.halfWindow else { return }
+        try addMels(upTo: (sampleCount - Self.halfWindow) / Self.hop + 1, last: false)
+        // เก็บช่วงสุดท้ายไว้จนกว่าจะรู้ว่ามีเสียงต่อหรือไม่
+        while pendingMels.count > Self.chunkMels * Self.mels { try runChunk(final: false) }
+    }
+
+    func finish() throws {
+        guard sampleCount > 0 else { return }
+        try addMels(upTo: sampleCount / Self.hop + 1, last: true)
+        while pendingMels.count > Self.chunkMels * Self.mels { try runChunk(final: false) }
+        if !pendingMels.isEmpty { try runChunk(final: true) }
+    }
+
+    private func addMels(upTo end: Int, last: Bool) throws {
+        guard end > melCount else { return }
+        // เริ่มก่อนหน้า 2 frame เพื่อให้ขอบหน้าต่างเหมือนคำนวณทั้งไฟล์
+        let start = max(0, melCount - 2) * Self.hop
+        var part = Array(samples[(start - firstSample)...])
+        if !last { part = Array(part.prefix((end - 1) * Self.hop + Self.halfWindow - start)) }
+        let mel = try model.frontend.run([
+            ("audio", OrtTensor(model.rt, floats: part, shape: [1, Int64(part.count)])),
+            ("audio_lens", OrtTensor(model.rt, ints: [Int64(part.count)], shape: [1])),
+        ], outputs: ["mel"])[0]
+        let skip = melCount - start / Self.hop
+        pendingMels += try mel.floats(skip * Self.mels..<(skip + end - melCount) * Self.mels)
+        melCount = end
+        let keep = max(0, melCount - 2) * Self.hop
+        samples.removeFirst(min(samples.count, keep - firstSample))
+        firstSample = keep
+    }
+
+    private func resetEncoder() throws {
+        position = 0
+        state = try Self.stateShapes.map { name, shape in
+            (name, name == "kv_len" ? try OrtTensor(model.rt, ints: [0], shape: shape)
+                : try OrtTensor(model.rt, floats: [Float](repeating: 0, count: Int(shape.reduce(1, *))), shape: shape))
+        }
+    }
+
+    private func resetDecoder() throws {
+        crossValues = [[Float]](repeating: [], count: 2 * Self.layers * Self.heads)
+        past = try Self.pastNames.map { _ in
+            try OrtTensor(model.rt, floats: [], shape: [1, Int64(Self.heads), 0, Int64(Self.headDim)])
+        }
+        history = prompt
+        decoderPosition = 0
+        tokens = []
+        segmentFrames = 0
+        heardSpeech = false
+    }
+
+    private func runChunk(final: Bool) throws {
+        let size = Self.chunkMels * Self.mels
+        var mel = Array(pendingMels.prefix(size))
+        pendingMels.removeFirst(mel.count)
+        let valid = mel.count / Self.mels
+        mel += [Float](repeating: 0, count: size - mel.count)
+
+        let out = try model.encoder.run([
+            ("mel", OrtTensor(model.rt, floats: mel, shape: [1, Int64(Self.chunkMels), Int64(Self.mels)])),
+            ("n_valid", OrtTensor(model.rt, ints: [Int64(valid)], shape: [])),
+            ("pos", OrtTensor(model.rt, ints: [Int64(position)], shape: [])),
+        ] + state, outputs: Self.encoderOutputs)
+        let frames = try out[2].firstInt()
+        state = Array(zip(Self.stateShapes.map(\.0), out[3...]))
+        position += frames
+        segmentFrames += frames
+        for id in try out[1].ints(frames) {
+            blankRun = id == 0 ? blankRun + 1 : 0
+            heardSpeech = heardSpeech || id != 0
+        }
+        try addCross(out[0], frames: frames)
+
+        let endpoint = heardSpeech && blankRun >= Self.endpointFrames
+        let close = final || endpoint || segmentFrames >= Self.maxSegmentFrames
+        let ended = try decode(final: close)
+        if close || ended {
+            closedText = text
+            try resetDecoder()
+            if position >= Self.restartFrames { try resetEncoder() }
+        }
+    }
+
+    private func addCross(_ encoded: OrtTensor, frames: Int) throws {
+        guard frames > 0 else { return }
+        let enc = try OrtTensor(model.rt, floats: encoded.floats(0..<frames * 768), shape: [1, Int64(frames), 768])
+        let kv = try model.cross.run([("enc", enc), ("enc_lens", OrtTensor(model.rt, ints: [Int64(frames)], shape: [1]))],
+                                     outputs: ["cross_k", "cross_v"]) // [layer, 1, head, frame, dim]
+        let block = frames * Self.headDim, perTensor = Self.layers * Self.heads
+        for (t, tensor) in kv.enumerated() {
+            for i in 0..<perTensor { crossValues[t * perTensor + i] += try tensor.floats(i * block..<(i + 1) * block) }
+        }
+    }
+
+    /// ถอดต่อจนโมเดลขอรอเสียงเพิ่ม · คืน true ถ้าประโยคจบเอง
+    private func decode(final: Bool) throws -> Bool {
+        let frames = crossValues[0].count / Self.headDim
+        guard frames > 0 else { return false }
+        let shape = [1, Int64(Self.heads), Int64(frames), Int64(Self.headDim)]
+        let cross = try Self.crossNames.enumerated().map { i, name in
+            (name, try OrtTensor(model.rt, floats: Array(crossValues[i * Self.heads..<(i + 1) * Self.heads].joined()),
+                                 shape: shape))
+        } + [("cross_add", try OrtTensor(model.rt, floats: [Float](repeating: 0, count: frames),
+                                         shape: [1, 1, 1, Int64(frames)]))]
+        while tokens.count < Self.maxTokens, decoderPosition < Self.lastPosition {
+            let p = decoderPosition < prompt.count ? decoderPosition
+                : min(Self.maxPromptPos + decoderPosition - prompt.count, Self.lastPosition)
+            let out = try model.decoder.run([
+                ("tokens", OrtTensor(model.rt, ints: [Int64(history[decoderPosition])], shape: [1, 1])),
+                ("pos", OrtTensor(model.rt, ints: [Int64(p)], shape: [1])),
+            ] + Array(zip(Self.pastNames, past)) + cross, outputs: Self.decoderOutputs)
+            past = Array(out.dropFirst())
+            decoderPosition += 1
+            if decoderPosition < prompt.count { continue }
+            let next = try out[0].firstInt()
+            if next == Self.eot { return true }
+            if next == Self.wait, final { return true }
+            history.append(next)
+            if next == Self.wait { return false }
+            tokens.append(next)
+        }
+        return true
     }
 }

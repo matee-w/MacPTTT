@@ -78,6 +78,8 @@ ditto "$APP" "./$NAME.app"
 case "$MODE" in
 --install)
     pkill -x "$NAME" 2>/dev/null || true
+    # รอให้ตัวเก่าปิดสนิท ไม่เช่นนั้น open จะล้มด้วย error -600
+    for _ in 1 2 3 4 5 6 7 8 9 10; do pgrep -x "$NAME" >/dev/null || break; sleep 0.5; done
     rm -rf "/Applications/$NAME.app"
     ditto "$APP" "/Applications/$NAME.app"
     echo "Installed to /Applications/$NAME.app"

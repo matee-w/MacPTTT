@@ -1,6 +1,7 @@
 // ทดสอบ VISAI OpenSpeech โดยไม่ต้องใช้ไมค์ (build: ./build.sh --transcribe)
 //   say -v Kanya --data-format=LEI16@16000 -o /tmp/t.wav "สวัสดีครับ"
-//   ./transcribe [--lang th|en] [--no-punctuation] [--live] <โฟลเดอร์โมเดล> <libonnxruntime> /tmp/t.wav …
+//   ./transcribe [--lang th|en] [--no-punctuation] [--live] [--streaming] <โฟลเดอร์โมเดล> <libonnxruntime> /tmp/t.wav …
+// --streaming ใช้โมเดล streaming (โฟลเดอร์ OpenSpeechStreaming)
 // --live ป้อนเสียงทีละ 0.6 วินาทีและแสดงผลระหว่างทางเหมือนตอนพูดจริง
 
 import Foundation
@@ -34,6 +35,7 @@ func readWAV(_ path: String) -> [Float] {
 
 var options = OpenSpeechOptions()
 var live = false
+var streaming = false
 var args = Array(CommandLine.arguments.dropFirst())
 while let a = args.first, a.hasPrefix("--") {
     args.removeFirst()
@@ -41,6 +43,7 @@ while let a = args.first, a.hasPrefix("--") {
     case "--lang" where !args.isEmpty: options.language = args.removeFirst()
     case "--no-punctuation": options.punctuation = false
     case "--live": live = true
+    case "--streaming": streaming = true
     default: fail("Unknown option \(a)")
     }
 }
@@ -48,6 +51,23 @@ guard args.count >= 3 else { fail("usage: transcribe [options] <model dir> <libo
 
 do {
     var t = Date()
+    if streaming {
+        let model = try OpenSpeechStreamingModel(directory: URL(fileURLWithPath: args[0]), runtimeLibrary: args[1], threads: 2)
+        FileHandle.standardError.write(Data(String(format: "loaded in %.2fs\n", Date().timeIntervalSince(t)).utf8))
+        for path in args.dropFirst(2) {
+            let audio = readWAV(path), stream = try OpenSpeechStream(model: model, options: options)
+            t = Date()
+            for start in stride(from: 0, to: audio.count, by: 1600) {
+                let before = stream.text
+                try stream.feed(Array(audio[start..<min(start + 1600, audio.count)]))
+                if live, stream.text != before { print(String(format: "  %.1fs", Double(start + 1600) / 16000), stream.text) }
+            }
+            try stream.finish()
+            print(String(format: "%@\t%.1fs\t%.2fs\t%@", (path as NSString).lastPathComponent,
+                         Double(audio.count) / 16000, Date().timeIntervalSince(t), stream.text))
+        }
+        exit(0)
+    }
     let model = try OpenSpeechModel(directory: URL(fileURLWithPath: args[0]), runtimeLibrary: args[1], threads: 4)
     FileHandle.standardError.write(Data(String(format: "loaded in %.2fs\n", Date().timeIntervalSince(t)).utf8))
     for path in args.dropFirst(2) {

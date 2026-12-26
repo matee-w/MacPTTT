@@ -88,14 +88,20 @@ macOS บางรุ่นที่เก่ากว่าไม่มีโ�
 - ระหว่างใช้งาน บรรทัดสถานะจะขึ้นว่า `Cloud: Thai`
 
 ## VISAI OpenSpeech
-[VISAI OpenSpeech](https://huggingface.co/VISAI-AI/visai-openspeech-offline-flash-preview) เป็นโมเดลเปิดสำหรับไทย อังกฤษ และจีน โดย VISAI AI (research preview) เลือกที่ **Speech Model → VISAI OpenSpeech** แอปจะถามก่อนดาวน์โหลดโมเดล (ราว 1.2 GB ครั้งเดียว) แล้วสลับไปใช้ให้เมื่อพร้อม
+[VISAI OpenSpeech](https://huggingface.co/VISAI-AI/visai-openspeech-offline-flash-preview) เป็นโมเดลเปิดสำหรับไทย อังกฤษ และจีน โดย VISAI AI (research preview) มีสองแบบในเมนู **Speech Model** แอปจะถามก่อนดาวน์โหลด (ครั้งเดียว) แล้วสลับไปใช้ให้เมื่อพร้อม
+
+| | ข้อความขึ้น | ดาวน์โหลด | หมายเหตุ |
+|---|---|---|---|
+| **Live** | ขณะพูด | ราว 410 MB | ไม่ย้อนแก้คำที่พิมพ์ไปแล้ว ใช้ CPU น้อย |
+| **After Release** | ตอนปล่อยปุ่ม | ราว 1.2 GB | แม่นกว่าเล็กน้อย ใช้หน่วยความจำราว 1.5 GB ขณะเลือกใช้ |
+
 - รันบนเครื่องด้วย ONNX Runtime หลังดาวน์โหลดแล้วไม่ต้องต่อเน็ต และเสียงไม่ถูกส่งออกจากเครื่อง
 - ถอดไทยปนอังกฤษได้ในรอบเดียว เขียนตัวเลขเป็นเลข และไม่ต้องใช้สิทธิ์ Speech Recognition หรือโมเดล Dictation ของ macOS
-- ต้องใช้ macOS 13.4 ขึ้นไป และใช้หน่วยความจำราว 1.5 GB ขณะเลือกใช้อยู่
+- ต้องใช้ macOS 13.4 ขึ้นไป
 - คำสั่งเสียงภาษาไทยใช้ได้ ส่วนคำสั่งภาษาอังกฤษ ("comma", "new line" ฯลฯ) เป็นความสามารถของ macOS Speech จึงใช้ไม่ได้
-- ลบโมเดลได้ที่ **Speech Model → Remove VISAI OpenSpeech Model…** (เก็บอยู่ที่ `~/Library/Application Support/MacPTTT/OpenSpeech`)
+- ลบโมเดลได้ที่ **Speech Model → Remove Model…** (เก็บอยู่ที่ `~/Library/Application Support/MacPTTT`)
 
-เครดิต: VISAI OpenSpeech โดย VISAI AI, [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/) — encoder เป็นไฟล์ต้นฉบับ ส่วน decoder เป็นรุ่น int8 ที่ [PyThaiNLP แปลง](https://huggingface.co/pythainlp/pythaiasr-visai-openspeech-offline-flash-preview-onnx)
+เครดิต: VISAI OpenSpeech โดย VISAI AI, [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/) — รุ่น int8 แปลงโดย [PyThaiNLP](https://huggingface.co/pythainlp) (Live ทั้งหมดยกเว้น front end และ decoder ของ After Release)
 
 ## Build จากซอร์สโค้ด
 ต้องมี Xcode หรือ Command Line Tools (`xcode-select --install`)

@@ -87,14 +87,20 @@ Some older macOS versions have no on-device model for Thai. Turn on **Language �
 - The status line shows `Cloud: Thai` while it is in use.
 
 ## VISAI OpenSpeech
-[VISAI OpenSpeech](https://huggingface.co/VISAI-AI/visai-openspeech-offline-flash-preview) is an open Thai, English and Chinese model by VISAI AI (research preview). Choose **Speech Model → VISAI OpenSpeech**; MacPTTT asks before downloading the model (about 1.2 GB, once) and switches when it is ready.
+[VISAI OpenSpeech](https://huggingface.co/VISAI-AI/visai-openspeech-offline-flash-preview) is an open Thai, English and Chinese model by VISAI AI (research preview). It comes in two versions under **Speech Model**; MacPTTT asks before downloading one (once) and switches when it is ready.
+
+| | Text appears | Download | Notes |
+|---|---|---|---|
+| **Live** | while you speak | about 410 MB | Never rewrites words it has typed; light on the CPU |
+| **After Release** | when you release the key | about 1.2 GB | A little more accurate; uses about 1.5 GB of memory while selected |
+
 - Runs on your Mac with ONNX Runtime: no internet after the download, and no audio leaves your Mac.
 - Handles Thai mixed with English in one pass, writes numbers as digits, and needs neither the Speech Recognition permission nor a macOS dictation model.
-- Needs macOS 13.4 or later and about 1.5 GB of memory while selected.
+- Needs macOS 13.4 or later.
 - Thai voice commands work. The English ones ("comma", "new line", …) are a macOS Speech feature and do not.
-- **Speech Model → Remove VISAI OpenSpeech Model…** deletes the download (`~/Library/Application Support/MacPTTT/OpenSpeech`).
+- **Speech Model → Remove Model…** deletes a download (kept in `~/Library/Application Support/MacPTTT`).
 
-Credit: VISAI OpenSpeech by VISAI AI, [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/). The encoder is the original; the decoder is the int8 version [quantized by PyThaiNLP](https://huggingface.co/pythainlp/pythaiasr-visai-openspeech-offline-flash-preview-onnx).
+Credit: VISAI OpenSpeech by VISAI AI, [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/). Int8 versions quantized by [PyThaiNLP](https://huggingface.co/pythainlp) (all of Live except its front end; the decoder of After Release).
 
 ## Build from source
 Needs Xcode or the Command Line Tools (`xcode-select --install`).
