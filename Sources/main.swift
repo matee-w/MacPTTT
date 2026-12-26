@@ -1415,6 +1415,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(item("Open Accessibility Settings…", #selector(openAccessibility)))
         menu.addItem(item("Open Microphone Settings…", #selector(openMicrophone)))
         menu.addItem(.separator())
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "?"
+        menu.addItem(NSMenuItem(title: "Version \(version)", action: nil, keyEquivalent: ""))
         menu.addItem(NSMenuItem(title: "Quit MacPTTT", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
         statusItem.menu = menu
     }
