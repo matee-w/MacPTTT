@@ -3,6 +3,7 @@
 // ไม่มีเสียง feedback ตอนเริ่ม/จบ · ขณะพูดแสดงคลื่นเสียงด้านล่างกลางจอ
 
 import Cocoa
+import CryptoKit
 import Speech
 import AVFoundation
 import ApplicationServices
@@ -14,6 +15,8 @@ import ServiceManagement
 enum Config {
     /// รอผลลัพธ์สุดท้ายหลังปล่อยปุ่มนานสุดกี่วินาที (ต่อหนึ่งรอบการถอดความ)
     static let finalResultTimeout: TimeInterval = 2.0
+    /// OpenSpeech: รอผลสุดท้ายได้นานกว่า (อาจต้องโหลดโมเดลก่อน)
+    static let openSpeechTimeout: TimeInterval = 30
     /// โหมดอัตโนมัติ: ถ้าภาษาแรกได้ confidence ≥ ค่านี้ ใช้ผลนั้นทันทีโดยไม่ลองภาษาอื่น
     static let autoAcceptConfidence = 0.6
     /// คืนค่า clipboard เดิมหลังวางข้อความ (วินาที)
@@ -70,8 +73,33 @@ enum LanguageMode: String, CaseIterable {
     }
 }
 
+/// โมเดลที่ใช้ถอดเสียง — ทั้งสองแบบรันบนเครื่อง
+enum SpeechEngine: String, CaseIterable {
+    case macOS
+    /// ค่า "openSpeech" เดิมคือโมเดล offline ที่เลิกใช้แล้ว
+    case openSpeech = "openSpeechLive"
+
+    var title: String {
+        switch self {
+        case .macOS: return "macOS Speech"
+        case .openSpeech: return "VISAI OpenSpeech"
+        }
+    }
+}
+
 enum Settings {
     private static let d = UserDefaults.standard
+
+    /// โมเดลที่ผู้ใช้เลือก (ค่าเริ่มต้น VISAI OpenSpeech)
+    static var preferredEngine: SpeechEngine {
+        get { SpeechEngine(rawValue: d.string(forKey: "engine") ?? "") ?? .openSpeech }
+        set { d.set(newValue.rawValue, forKey: "engine") }
+    }
+
+    /// โมเดลที่ใช้จริงตอนนี้ — ถ้ายังไม่มีโมเดล OpenSpeech ใช้ของ macOS ไปก่อน
+    static var engine: SpeechEngine {
+        preferredEngine == .openSpeech && OpenSpeechStore.isSupported && OpenSpeechStore.isInstalled ? .openSpeech : .macOS
+    }
 
     static var hotkey: Hotkey {
         get { Hotkey.all.first { $0.id == d.string(forKey: "hotkey") } ?? .default }
@@ -241,15 +269,26 @@ struct Transcript {
     let confidence: Double
 }
 
-/// การถอดความหนึ่งรอบ ด้วยหนึ่งภาษา
-final class RecognitionPass {
+/// การถอดความหนึ่งรอบ (ใช้บน main thread ยกเว้น append)
+protocol TranscriptionPass: AnyObject {
+    /// partial result: (ข้อความทั้งหมด, ตำแหน่งท้ายคำที่ "นิ่ง" แล้ว [นับเป็น Character])
+    var onPartial: ((String, [Int]) -> Void)? { get set }
+    /// เรียกจาก audio thread ได้
+    func append(_ buffer: AVAudioPCMBuffer)
+    /// ปิดรับเสียง แล้วรอผลสุดท้าย (หรือ timeout)
+    func finish(timeout: TimeInterval, then: @escaping (Transcript) -> Void)
+    func cancel()
+}
+
+/// การถอดความหนึ่งรอบ ด้วยหนึ่งภาษา ผ่าน Speech framework
+final class RecognitionPass: TranscriptionPass {
     let localeID: String
     let request = SFSpeechAudioBufferRecognitionRequest()
+    func append(_ buffer: AVAudioPCMBuffer) { request.append(buffer) }
     private let recognizer: SFSpeechRecognizer
     private var task: SFSpeechRecognitionTask?
     private var isDone = false
     private var waiter: ((Transcript) -> Void)?
-    /// partial result: (ข้อความทั้งหมด, ตำแหน่งท้ายคำที่ "นิ่ง" แล้ว [นับเป็น Character])
     var onPartial: ((String, [Int]) -> Void)?
 
     // Speech บนเครื่องเริ่มประโยคใหม่หลังเงียบ ~1.5 วิ — ผลหลังจากนั้น (รวมผลสุดท้าย) มีแค่ประโยคใหม่
@@ -401,8 +440,9 @@ final class Dictator {
 
     private let engine = AVAudioEngine()
     private let recorder = BufferRecorder()
-    private var pass: RecognitionPass?
+    private var pass: TranscriptionPass?
     private var candidates: [String] = []
+    private var finishTimeout = Config.finalResultTimeout
     private var session = 0
 
     /// เริ่มอัดเสียงและถอดความ คืนค่า false ถ้าเริ่มไม่ได้
@@ -413,19 +453,29 @@ final class Dictator {
         let format = input.outputFormat(forBus: 0)
         guard format.channelCount > 0 else { return false } // ไม่มีไมค์หรือยังไม่ได้รับอนุญาต
 
-        candidates = Settings.candidates
-        guard let first = candidates.first, let live = RecognitionPass(localeID: first) else { return false }
+        let live: TranscriptionPass
+        switch Settings.engine {
+        case .openSpeech:
+            candidates = [] // โมเดลเดียวถอดได้ทุกภาษา ไม่ต้องถอดซ้ำ
+            guard let p = OpenSpeechPass(sampleRate: format.sampleRate) else { return false }
+            live = p
+            finishTimeout = Config.openSpeechTimeout
+        case .macOS:
+            candidates = Settings.candidates
+            guard let first = candidates.first, let p = RecognitionPass(localeID: first) else { return false }
+            live = p
+            finishTimeout = Config.finalResultTimeout
+        }
         pass = live
         session += 1
         live.onPartial = { [weak self] in self?.onPartial?($0, $1) }
 
-        let req = live.request
         let rec = recorder
         let keepAudio = candidates.count > 1
         rec.reset()
 
         let tap: AVAudioNodeTapBlock = { [weak self] buffer, _ in
-            req.append(buffer)
+            live.append(buffer)
             if keepAudio { rec.append(buffer) }
             let levels = Dictator.levels(of: buffer)
             DispatchQueue.main.async { self?.onLevels?(levels) }
@@ -434,6 +484,7 @@ final class Dictator {
         let bufferSize = AVAudioFrameCount(format.sampleRate * 0.1)
 
         input.removeTap(onBus: 0)
+        #if MACOS_27_SDK // ตั้งโดย build.sh — SDK รุ่นเก่ากว่าไม่มี API นี้
         if #available(macOS 27.0, *) {
             // API ใหม่ (NS_REFINED_FOR_SWIFT) ถูก import เป็น throws โดยช่อง error เป็น ()
             do {
@@ -447,6 +498,9 @@ final class Dictator {
         } else {
             input.installTap(onBus: 0, bufferSize: bufferSize, format: format, block: tap)
         }
+        #else
+        input.installTap(onBus: 0, bufferSize: bufferSize, format: format, block: tap)
+        #endif
 
         engine.prepare()
         do {
@@ -470,7 +524,7 @@ final class Dictator {
         engine.inputNode.removeTap(onBus: 0)
 
         let s = session
-        live.finish(timeout: Config.finalResultTimeout) { [weak self] first in
+        live.finish(timeout: finishTimeout) { [weak self] first in
             guard let self, s == self.session else { return }
             let others = Array(self.candidates.dropFirst())
             if others.isEmpty || first.confidence >= Config.autoAcceptConfidence {
@@ -507,7 +561,7 @@ final class Dictator {
     private func done(_ t: Transcript, _ completion: (String) -> Void) {
         pass = nil
         state = .idle
-        if Settings.language == .auto, !t.text.isEmpty { Settings.lastDetected = t.localeID }
+        if Settings.language == .auto, !t.text.isEmpty, candidates.contains(t.localeID) { Settings.lastDetected = t.localeID }
         completion(t.text)
     }
 
@@ -544,6 +598,325 @@ final class Dictator {
             i = end
         }
         return out
+    }
+}
+
+// MARK: - VISAI OpenSpeech
+
+/// ไฟล์โมเดลใน Application Support · ดาวน์โหลดจาก Hugging Face (ตรึง revision และตรวจ SHA-256)
+enum OpenSpeechStore {
+    struct File {
+        let name: String
+        let url: URL
+        let size: Int64
+        let sha256: String
+    }
+
+    private static let root = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        .appendingPathComponent("MacPTTT", isDirectory: true)
+    static let directory = root.appendingPathComponent("OpenSpeechStreaming", isDirectory: true)
+    private static let hub = "https://huggingface.co/"
+
+    private static func file(_ repo: String, _ name: String, _ size: Int64, _ sha256: String) -> File {
+        File(name: name, url: URL(string: hub + repo + name)!, size: size, sha256: sha256)
+    }
+
+    // "pythainlp" = รุ่น int8 ที่ PyThaiNLP แปลงจากโมเดลของ VISAI
+
+    static let files: [File] = {
+        let visai = "VISAI-AI/visai-openspeech-streaming-flash-preview/resolve/93cbdbd9dc1fd3ffa34805691e7292d88af710c7/"
+        let pythainlp = "pythainlp/pythaiasr-visai-openspeech-streaming-flash-preview-onnx/resolve/b35abbf0f09cd01d791ca58be16138ba3caad6d6/"
+        let names = OpenSpeechModel.files
+        return [
+            file(visai, names.tokenizer, 437_113, "09932f3fff6cd869cc91de5bfb4f76599bff373e22bc1d26fe334a21dba3775f"),
+            file(visai, names.frontend, 1_147_710, "ce652eb1c30328b60a1c20381640552dd66f8dae03c2b59b7331f315cbf1e2aa"),
+            file(pythainlp, names.cross, 7_166_447, "1d00521812e3a7136a6050ab72a96dd66c98d0a8fd37981790d9a4eb5a590722"),
+            file(pythainlp, names.decoder, 134_576_478, "67d6399d3e24f3c3de1eb049469dd51e0e89721d3d98aa053bf7c0e4a0ac7ab3"),
+            file(pythainlp, names.encoder, 266_345_482, "bbe240fe4f8db49db10d5a86402ea325847367ad864e875dff1e3a669ab43400"),
+        ]
+    }()
+
+    static var totalSize: Int64 { files.reduce(0) { $0 + $1.size } }
+    static var sizeText: String { ByteCountFormatter.string(fromByteCount: totalSize, countStyle: .file) }
+
+    static func location(_ f: File) -> URL { directory.appendingPathComponent(f.name) }
+
+    /// ไฟล์ถูกย้ายเข้าโฟลเดอร์นี้หลังตรวจ SHA-256 แล้วเท่านั้น จึงเช็กแค่ขนาด
+    static func isInstalled(_ f: File) -> Bool {
+        let size = try? FileManager.default.attributesOfItem(atPath: location(f).path)[.size] as? Int64
+        return size == f.size
+    }
+
+    static var isInstalled: Bool { files.allSatisfy(isInstalled) }
+
+    /// ลบโมเดล offline (1.2 GB) ที่แอปรุ่นก่อนดาวน์โหลดไว้
+    static func removeOldModel() {
+        let old = root.appendingPathComponent("OpenSpeech", isDirectory: true)
+        guard FileManager.default.fileExists(atPath: old.path) else { return }
+        do { try FileManager.default.removeItem(at: old) } catch {
+            NSLog("MacPTTT: cannot remove old model: \(error.localizedDescription)")
+        }
+    }
+
+    /// ONNX Runtime ในแอปต้องใช้ macOS 13.4 ขึ้นไป
+    static var isSupported: Bool {
+        if #available(macOS 13.4, *) { return true }
+        return false
+    }
+}
+
+/// ดาวน์โหลดไฟล์โมเดลทีละไฟล์ (ใช้บน main thread) · ไฟล์ที่เสร็จแล้วไม่ต้องโหลดซ้ำถ้าเริ่มใหม่
+final class OpenSpeechDownloader: NSObject, URLSessionDownloadDelegate {
+    private(set) var progress: Double?
+    var onProgress: (() -> Void)?
+    private var completion: ((Error?) -> Void)?
+    private var current: OpenSpeechStore.File?
+    private var session: URLSession?
+
+    var isRunning: Bool { completion != nil }
+
+    func start(completion: @escaping (Error?) -> Void) {
+        guard !isRunning else { return }
+        self.completion = completion
+        progress = 0
+        session = URLSession(configuration: .ephemeral, delegate: self, delegateQueue: .main)
+        next()
+    }
+
+    func cancel() { finish(CancellationError()) }
+
+    private func next() {
+        guard let file = OpenSpeechStore.files.first(where: { !OpenSpeechStore.isInstalled($0) }) else {
+            finish(nil)
+            return
+        }
+        current = file
+        session?.downloadTask(with: file.url).resume()
+    }
+
+    private func finish(_ error: Error?) {
+        guard let done = completion else { return }
+        completion = nil
+        current = nil
+        progress = nil
+        session?.invalidateAndCancel()
+        session = nil
+        done(error)
+    }
+
+    func urlSession(_ s: URLSession, downloadTask: URLSessionDownloadTask, didWriteData: Int64,
+                    totalBytesWritten: Int64, totalBytesExpectedToWrite: Int64) {
+        guard s === session else { return }
+        let done = OpenSpeechStore.files.filter(OpenSpeechStore.isInstalled).reduce(0) { $0 + $1.size }
+        progress = min(1, Double(done + totalBytesWritten) / Double(OpenSpeechStore.totalSize))
+        onProgress?()
+    }
+
+    func urlSession(_ s: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
+        guard s === session, let file = current else { return }
+        let fm = FileManager.default
+        // ไฟล์ที่ location ถูกลบทันทีที่ method นี้จบ — ย้ายออกมาก่อน แล้วค่อยตรวจใน background
+        let temp = OpenSpeechStore.directory.appendingPathComponent(file.name + ".download")
+        do {
+            if let code = (downloadTask.response as? HTTPURLResponse)?.statusCode, code != 200 {
+                throw OpenSpeechError("The server returned HTTP \(code). Try again later.")
+            }
+            try fm.createDirectory(at: OpenSpeechStore.directory, withIntermediateDirectories: true)
+            try? fm.removeItem(at: temp)
+            try fm.moveItem(at: location, to: temp)
+        } catch {
+            finish(error)
+            return
+        }
+        DispatchQueue.global(qos: .userInitiated).async {
+            let result = Result { try Self.sha256(of: temp) }
+            DispatchQueue.main.async {
+                guard s === self.session else { try? fm.removeItem(at: temp); return } // ถูกยกเลิกไปแล้ว
+                do {
+                    guard try result.get() == file.sha256 else {
+                        throw OpenSpeechError("\(file.name) is damaged (checksum mismatch). Try again.")
+                    }
+                    let target = OpenSpeechStore.location(file)
+                    try? fm.removeItem(at: target)
+                    try fm.moveItem(at: temp, to: target)
+                    self.next()
+                } catch {
+                    try? fm.removeItem(at: temp)
+                    self.finish(error)
+                }
+            }
+        }
+    }
+
+    func urlSession(_ s: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        if let error, s === session { finish(error) }
+    }
+
+    private static func sha256(of url: URL) throws -> String {
+        let h = try FileHandle(forReadingFrom: url)
+        defer { try? h.close() }
+        var hash = SHA256()
+        while try autoreleasepool(invoking: {
+            guard let chunk = try h.read(upToCount: 4 << 20), !chunk.isEmpty else { return false }
+            hash.update(data: chunk)
+            return true
+        }) {}
+        return hash.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+}
+
+/// โมเดลที่โหลดไว้ในหน่วยความจำ — ทุกอย่างรันบนคิวเดียว
+final class OpenSpeechService {
+    static let shared = OpenSpeechService()
+    let queue = DispatchQueue(label: "MacPTTT.OpenSpeech", qos: .userInitiated)
+    private var model: OpenSpeechModel?
+
+    /// เรียกบน queue เท่านั้น
+    func loadedModel() throws -> OpenSpeechModel {
+        if let model { return model }
+        guard OpenSpeechStore.isSupported else { throw OpenSpeechError("VISAI OpenSpeech needs macOS 13.4 or later") }
+        guard let frameworks = Bundle.main.privateFrameworksPath else { throw OpenSpeechError("ONNX Runtime missing") }
+        // 2 thread ก็ทันเสียงสด และใช้ CPU รวมน้อยกว่า
+        let m = try OpenSpeechModel(directory: OpenSpeechStore.directory,
+                                    runtimeLibrary: frameworks + "/libonnxruntime.dylib", threads: 2)
+        model = m
+        return m
+    }
+
+    /// โหลดล่วงหน้า เพื่อให้การพูดครั้งแรกไม่ต้องรอ
+    func preload(completion: @escaping (Error?) -> Void) {
+        queue.async {
+            var failure: Error?
+            do { _ = try self.loadedModel() } catch {
+                failure = error
+                NSLog("MacPTTT OpenSpeech: \(error.localizedDescription)")
+            }
+            DispatchQueue.main.async { completion(failure) }
+        }
+    }
+
+    /// คืนหน่วยความจำ
+    func unload() { queue.async { self.model = nil } }
+}
+
+/// การถอดความหนึ่งครั้งด้วย OpenSpeech — ป้อนเสียงเข้าโมเดลทันทีที่ได้รับ
+final class OpenSpeechPass: TranscriptionPass {
+    var onPartial: ((String, [Int]) -> Void)?
+
+    private let options: OpenSpeechOptions
+    private let monoFormat: AVAudioFormat
+    private let converter: AVAudioConverter
+    private let outputFormat: AVAudioFormat
+    private var waiter: ((Transcript) -> Void)?
+    private var lastText = ""
+    /// ใช้บนคิวของโมเดลเท่านั้น
+    private var stream: OpenSpeechStream?
+
+    private let lock = NSLock()
+    private var cancelled = false
+
+    init?(sampleRate: Double) {
+        guard let mono = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: sampleRate,
+                                       channels: 1, interleaved: false),
+              let out = AVAudioFormat(commonFormat: .pcmFormatFloat32,
+                                      sampleRate: Double(OpenSpeechModel.sampleRate), channels: 1, interleaved: false),
+              let converter = AVAudioConverter(from: mono, to: out) else { return nil }
+        monoFormat = mono
+        outputFormat = out
+        self.converter = converter
+        var options = OpenSpeechOptions()
+        switch Settings.language {
+        case .auto: options.language = nil
+        case .thai: options.language = "th"
+        case .english: options.language = "en"
+        }
+        options.punctuation = Settings.autoPunctuation
+        self.options = options
+    }
+
+    /// แปลงเป็น 16 kHz mono (ใช้ช่องแรกของไมค์) — เรียกจาก audio thread ทีละ buffer
+    func append(_ buffer: AVAudioPCMBuffer) {
+        guard let source = buffer.floatChannelData?[0], buffer.frameLength > 0,
+              let mono = AVAudioPCMBuffer(pcmFormat: monoFormat, frameCapacity: buffer.frameLength) else { return }
+        mono.frameLength = buffer.frameLength
+        let stride = buffer.stride
+        for i in 0..<Int(buffer.frameLength) { mono.floatChannelData![0][i] = source[i * stride] }
+
+        let capacity = AVAudioFrameCount(Double(buffer.frameLength) * outputFormat.sampleRate / monoFormat.sampleRate) + 64
+        guard let out = AVAudioPCMBuffer(pcmFormat: outputFormat, frameCapacity: capacity) else { return }
+        var supplied = false
+        var error: NSError?
+        converter.convert(to: out, error: &error) { _, status in
+            if supplied { status.pointee = .noDataNow; return nil }
+            supplied = true
+            status.pointee = .haveData
+            return mono
+        }
+        if let error { NSLog("MacPTTT OpenSpeech: \(error.localizedDescription)"); return }
+        feed(Array(UnsafeBufferPointer(start: out.floatChannelData![0], count: Int(out.frameLength))))
+    }
+
+    private var isCancelled: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return cancelled
+    }
+
+    private func setCancelled() { lock.lock(); cancelled = true; lock.unlock() }
+
+    /// ทำงานบนคิวของโมเดล แล้วส่งผลกลับ main thread (nil = ล้มเหลวหรือถูกยกเลิก)
+    private func run(_ work: @escaping () throws -> String?, then: @escaping (String?) -> Void) {
+        OpenSpeechService.shared.queue.async {
+            var text: String?
+            if !self.isCancelled {
+                do { text = try work() } catch {
+                    self.setCancelled()
+                    NSLog("MacPTTT OpenSpeech: \(error.localizedDescription)")
+                }
+            }
+            DispatchQueue.main.async { then(text) }
+        }
+    }
+
+    private func openStream() throws -> OpenSpeechStream {
+        if let stream { return stream }
+        let s = try OpenSpeechStream(model: OpenSpeechService.shared.loadedModel(), options: options)
+        stream = s
+        return s
+    }
+
+    private func feed(_ samples: [Float]) {
+        run({
+            let s = try self.openStream()
+            try s.feed(samples)
+            return s.text
+        }, then: { text in
+            guard let text, text != self.lastText, !self.isCancelled else { return }
+            self.lastText = text
+            self.onPartial?(text, [])
+        })
+    }
+
+    func finish(timeout: TimeInterval, then: @escaping (Transcript) -> Void) {
+        waiter = then
+        run({
+            let s = try self.openStream()
+            try s.finish()
+            return s.text
+        }, then: { self.fire($0) })
+        DispatchQueue.main.asyncAfter(deadline: .now() + timeout) { [weak self] in self?.fire(nil) }
+    }
+
+    func cancel() {
+        waiter = nil
+        setCancelled()
+    }
+
+    /// nil = ล้มเหลวหรือ timeout — ใช้ข้อความล่าสุดระหว่างพูดแทน
+    private func fire(_ text: String?) {
+        guard let w = waiter else { return }
+        waiter = nil
+        setCancelled()
+        w(Transcript(localeID: SpeechEngine.openSpeech.rawValue, text: text ?? lastText, confidence: 1))
     }
 }
 
@@ -664,13 +1037,19 @@ final class LiveTyper {
     private var previous = ""
     private var pauseWork: DispatchWorkItem?
 
-    init(output: TextOutput) { self.output = output }
+    /// partial result มีแต่ต่อท้าย ไม่แก้ของเดิม (OpenSpeech แบบ streaming) — พิมพ์ได้ทันทีไม่ต้องรอให้นิ่ง
+    private let appendOnly: Bool
+
+    init(output: TextOutput, appendOnly: Bool = false) {
+        self.output = output
+        self.appendOnly = appendOnly
+    }
 
     func update(text: String, boundaries: [Int]) {
         defer { previous = text }
         pauseWork?.cancel()
         let agree = LiveTyper.commonPrefixCount(previous, text)
-        if let cut = boundaries.last(where: { $0 <= agree }), cut > 0 {
+        if let cut = appendOnly ? text.count : boundaries.last(where: { $0 <= agree }), cut > 0 {
             var stable = String(text.prefix(cut))
             // ท้ายข้อความอาจเป็นคำสั่งเสียงที่ยังพูดไม่จบ (เช่น "เปิดวง…") — รอก่อน
             stable.removeLast(VoiceCommands.pendingSuffix(stable))
@@ -686,6 +1065,13 @@ final class LiveTyper {
 
     /// พิมพ์ส่วนที่เพิ่ม — ถ้าท้ายที่พิมพ์ไปแล้วไม่ตรง (สั้นๆ) ลบแล้วพิมพ์ใหม่ ไม่ต้องรอปล่อยปุ่ม
     private func commit(_ stable: String) {
+        // สระหรือวรรณยุกต์ที่มาทีหลังต่อท้ายตัวอักษรเดิมได้เลย ไม่ต้องลบแล้วพิมพ์ใหม่
+        if appendOnly, stable.unicodeScalars.starts(with: typed.unicodeScalars) {
+            let rest = String(String.UnicodeScalarView(stable.unicodeScalars.dropFirst(typed.unicodeScalars.count)))
+            if !rest.isEmpty { output.type(rest) }
+            typed = stable
+            return
+        }
         let keep = LiveTyper.commonPrefixCount(typed, stable)
         guard stable.count > keep else { return }
         let wrong = typed.count - keep
@@ -914,6 +1300,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let modelItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
     private let hotkeyMenu = NSMenu()
     private let languageMenu = NSMenu()
+    private let engineMenu = NSMenu()
+    private let downloadItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+    private let removeModelItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+    private let downloader = OpenSpeechDownloader()
     private let punctuationMenu = NSMenu()
     private let liveItem = NSMenuItem(title: "Type While Speaking", action: nil, keyEquivalent: "")
     private let autoPunctItem = NSMenuItem(title: "Automatic Punctuation", action: nil, keyEquivalent: "")
@@ -931,6 +1321,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         requestPermissions()
         installHotkey()
         updateStatus()
+        downloader.onProgress = { [weak self] in self?.updateDownloadItem() }
+        OpenSpeechStore.removeOldModel()
+        if Settings.engine == .openSpeech {
+            loadOpenSpeech()
+        } else if Settings.preferredEngine == .openSpeech, OpenSpeechStore.isSupported {
+            DispatchQueue.main.async { self.offerDownload() }
+        }
     }
 
     func menuWillOpen(_ menu: NSMenu) { updateStatus() }
@@ -968,6 +1365,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         hotkeyItem.submenu = hotkeyMenu
         menu.addItem(hotkeyItem)
 
+        for engine in SpeechEngine.allCases {
+            engineMenu.addItem(item(engine.title, #selector(selectEngine(_:)), engine.rawValue))
+        }
+        engineMenu.addItem(.separator())
+        downloadItem.target = self
+        downloadItem.action = #selector(cancelDownload)
+        engineMenu.addItem(downloadItem)
+        removeModelItem.target = self
+        removeModelItem.action = #selector(removeOpenSpeech)
+        engineMenu.addItem(removeModelItem)
+        engineMenu.addItem(item("About VISAI OpenSpeech…", #selector(openOpenSpeechPage)))
+        let engineItem = NSMenuItem(title: "Speech Model", action: nil, keyEquivalent: "")
+        engineItem.submenu = engineMenu
+        menu.addItem(engineItem)
+
         for mode in LanguageMode.allCases {
             languageMenu.addItem(item(mode.title, #selector(selectLanguage(_:)), mode.rawValue))
             if mode == .auto { languageMenu.addItem(.separator()) }
@@ -1003,6 +1415,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(item("Open Accessibility Settings…", #selector(openAccessibility)))
         menu.addItem(item("Open Microphone Settings…", #selector(openMicrophone)))
         menu.addItem(.separator())
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "?"
+        menu.addItem(NSMenuItem(title: "Version \(version)", action: nil, keyEquivalent: ""))
         menu.addItem(NSMenuItem(title: "Quit MacPTTT", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
         statusItem.menu = menu
     }
@@ -1049,7 +1463,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         Thai (say the word while dictating):
         \(thai)
 
-        English is handled by macOS: say "comma", "period", "question mark", \
+        English is handled by macOS Speech (not available with VISAI OpenSpeech): say "comma", "period", "question mark", \
         "exclamation point", "colon", "semicolon", "open/close parenthesis", \
         "new line", "new paragraph".
         """
@@ -1069,6 +1483,115 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard let raw = sender.representedObject as? String, let mode = LanguageMode(rawValue: raw) else { return }
         Settings.language = mode
         updateStatus()
+    }
+
+    // MARK: Speech model
+
+    @objc private func selectEngine(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String, let engine = SpeechEngine(rawValue: raw) else { return }
+        guard engine == .openSpeech else {
+            useMacOSSpeech()
+            return
+        }
+        guard OpenSpeechStore.isSupported else {
+            showAlert("VISAI OpenSpeech needs macOS 13.4 or later", "This Mac runs an older version.")
+            return
+        }
+        if OpenSpeechStore.isInstalled { useOpenSpeech() } else { offerDownload() }
+    }
+
+    private func useMacOSSpeech() {
+        Settings.preferredEngine = .macOS
+        OpenSpeechService.shared.unload()
+        updateStatus()
+    }
+
+    private func useOpenSpeech() {
+        Settings.preferredEngine = .openSpeech
+        loadOpenSpeech()
+        updateStatus()
+    }
+
+    /// โหลดโมเดลเข้าหน่วยความจำ — ถ้าไม่ได้ กลับไปใช้ของ macOS
+    private func loadOpenSpeech() {
+        OpenSpeechService.shared.preload { [weak self] error in
+            guard let self, let error, Settings.engine == .openSpeech else { return }
+            Settings.preferredEngine = .macOS
+            self.updateStatus()
+            self.showAlert("Could not load VISAI OpenSpeech", error.localizedDescription + "\n\nUsing macOS Speech instead.")
+        }
+    }
+
+    private func offerDownload() {
+        guard !downloader.isRunning else { return }
+        let alert = NSAlert()
+        alert.messageText = "Download VISAI OpenSpeech?"
+        alert.informativeText = """
+            The model is a one-time download of \(OpenSpeechStore.sizeText) from Hugging Face. After that it runs \
+            on this Mac without internet, and your voice never leaves it. It stays in memory while selected.
+
+            MacPTTT uses macOS Speech until the download finishes, or if you cancel. You can change this in the Speech Model menu.
+
+            VISAI OpenSpeech by VISAI AI (research preview), CC BY-SA 4.0. Quantized to int8 by PyThaiNLP.
+            """
+        alert.addButton(withTitle: "Download")
+        alert.addButton(withTitle: "Cancel")
+        NSApp.activate(ignoringOtherApps: true)
+        guard alert.runModal() == .alertFirstButtonReturn else {
+            useMacOSSpeech() // ไม่ถามซ้ำทุกครั้งที่เปิดแอป
+            return
+        }
+        downloader.start { [weak self] error in
+            guard let self else { return }
+            if let error {
+                self.updateStatus()
+                if !(error is CancellationError) {
+                    self.showAlert("Could not download VISAI OpenSpeech", error.localizedDescription)
+                }
+            } else {
+                self.useOpenSpeech()
+            }
+        }
+        updateStatus()
+    }
+
+    @objc private func cancelDownload() { downloader.cancel() }
+
+    @objc private func removeOpenSpeech() {
+        let alert = NSAlert()
+        alert.messageText = "Remove the VISAI OpenSpeech model?"
+        alert.informativeText = "This frees \(OpenSpeechStore.sizeText). MacPTTT will use macOS Speech. You can download the model again later."
+        alert.addButton(withTitle: "Remove")
+        alert.addButton(withTitle: "Cancel")
+        NSApp.activate(ignoringOtherApps: true)
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        useMacOSSpeech()
+        OpenSpeechService.shared.queue.async { // รอให้คืนโมเดลออกจากหน่วยความจำก่อน
+            let result = Result { try FileManager.default.removeItem(at: OpenSpeechStore.directory) }
+            DispatchQueue.main.async {
+                if case .failure(let error) = result {
+                    self.showAlert("Could not remove the model", error.localizedDescription)
+                }
+                self.updateStatus()
+            }
+        }
+    }
+
+    @objc private func openOpenSpeechPage() {
+        NSWorkspace.shared.open(URL(string: "https://huggingface.co/VISAI-AI/visai-openspeech-streaming-flash-preview")!)
+    }
+
+    private func showAlert(_ title: String, _ text: String) {
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = text
+        NSApp.activate(ignoringOtherApps: true)
+        alert.runModal()
+    }
+
+    private func updateDownloadItem() {
+        downloadItem.isHidden = !downloader.isRunning
+        downloadItem.title = "Downloading VISAI OpenSpeech… \(Int((downloader.progress ?? 0) * 100))% — Cancel"
     }
 
     // MARK: Permissions & status
@@ -1098,6 +1621,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             autoItem.title = LanguageMode.auto.title
                 + (Settings.lastDetected.map { " — last: \(LanguageMode.name(of: $0))" } ?? "")
         }
+        let engine = Settings.engine
+        for item in engineMenu.items where item.representedObject != nil {
+            item.state = (item.representedObject as? String) == engine.rawValue ? .on : .off
+        }
+        updateDownloadItem()
+        removeModelItem.title = "Remove VISAI OpenSpeech Model (\(OpenSpeechStore.sizeText))…"
+        removeModelItem.isHidden = !OpenSpeechStore.isInstalled || downloader.isRunning
         liveItem.state = Settings.typeWhileSpeaking ? .on : .off
         autoPunctItem.state = Settings.autoPunctuation ? .on : .off
         voiceCmdItem.state = Settings.voiceCommands ? .on : .off
@@ -1113,6 +1643,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let micOK = AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
         let axOK = AXIsProcessTrusted()
         func mark(_ b: Bool) -> String { b ? "✓" : "✗" }
+        cloudItem.isHidden = engine == .openSpeech
+        if engine == .openSpeech {
+            // ไม่ใช้ Speech framework จึงไม่ต้องมีสิทธิ์ Speech หรือโมเดลของ macOS
+            statusMenuItem.title = "VISAI OpenSpeech · Offline · Mic \(mark(micOK)) · Accessibility \(mark(axOK))"
+            modelItem.isHidden = true
+            if dictator.state == .idle { setIcon(.idle) }
+            return
+        }
         let cloud = OnDevice.wanted.filter(OnDevice.usesCloud)
         let mode = cloud.isEmpty ? "Offline" : "Cloud: \(cloud.map(LanguageMode.name(of:)).joined(separator: ", "))"
         statusMenuItem.title = "\(mode) · Mic \(mark(micOK)) · Speech \(mark(speechOK)) · Accessibility \(mark(axOK))"
@@ -1187,7 +1725,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         cancelled = false
         pressedAt = Date()
         pressToken += 1
-        typer = Settings.typeWhileSpeaking ? LiveTyper(output: KeyboardOutput()) : nil
+        typer = Settings.typeWhileSpeaking ? LiveTyper(
+            output: KeyboardOutput(), appendOnly: Settings.engine == .openSpeech) : nil
         if dictator.start() {
             // แสดงผลหลังกดค้างครู่หนึ่ง — ไม่กะพริบตอนใช้ปุ่มเป็นคีย์ลัด
             let token = pressToken
