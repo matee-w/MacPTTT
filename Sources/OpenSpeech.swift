@@ -1,6 +1,6 @@
-// VISAI OpenSpeech (https://huggingface.co/VISAI-AI/visai-openspeech-offline-flash-preview)
-// รันบนเครื่องด้วย ONNX Runtime: encoder (รับเสียงดิบ 16 kHz) → cross_kv → decoder ทีละ token แบบ greedy
-// encoder ใช้ fp32: รุ่น int8 เล็กกว่ามากแต่ถอดเสียงเบาเพี้ยน · decoder int8 แม่นเท่า fp32
+// VISAI OpenSpeech Streaming (https://huggingface.co/VISAI-AI/visai-openspeech-streaming-flash-preview)
+// รันบนเครื่องด้วย ONNX Runtime — ประมวลผลเสียงแต่ละช่วง 0.4 วินาทีครั้งเดียว และไม่แก้คำที่ออกมาแล้ว
+// ขั้นตอนตาม DecSession ใน speech_server/stream.py ของ visai-openspeech-inference-server (Apache 2.0)
 // ไฟล์นี้ใช้แค่ Foundation จึงทดสอบแยกจากแอปได้ — ดู Tools/transcribe/main.swift
 
 import Foundation
@@ -97,16 +97,15 @@ final class OrtSession {
     private let rt: OrtRuntime
     private let session: OpaquePointer
 
-    init(_ rt: OrtRuntime, path: String, threads: Int, spinning: Bool = true) throws {
+    init(_ rt: OrtRuntime, path: String, threads: Int) throws {
         self.rt = rt
         var options: OpaquePointer?
         try rt.check(rt.api.pointee.CreateSessionOptions(&options))
         defer { rt.api.pointee.ReleaseSessionOptions(options) }
         try rt.check(rt.api.pointee.SetIntraOpNumThreads(options, Int32(threads)))
         try rt.check(rt.api.pointee.SetSessionGraphOptimizationLevel(options, ORT_ENABLE_ALL))
-        if !spinning { // thread ที่ว่างให้หลับ ไม่วนรองาน — ประหยัด CPU เมื่อรันถี่ๆ
-            try rt.check(rt.api.pointee.AddSessionConfigEntry(options, "session.intra_op.allow_spinning", "0"))
-        }
+        // thread ที่ว่างให้หลับ ไม่วนรองาน — ประหยัด CPU เมื่อรันถี่ๆ
+        try rt.check(rt.api.pointee.AddSessionConfigEntry(options, "session.intra_op.allow_spinning", "0"))
         var s: OpaquePointer?
         try rt.check(rt.api.pointee.CreateSession(rt.env, path, options, &s))
         session = s!
@@ -190,26 +189,10 @@ struct OpenSpeechTokenizer {
         return Array(s.replacingOccurrences(of: "\u{2581}", with: " ").utf8)
     }
 
-    /// ข้อความ + ตำแหน่งท้าย token ทุกตัวยกเว้นตัวสุดท้าย (นับเป็น Character)
-    func decode(_ tokens: [Int]) -> (text: String, boundaries: [Int]) {
-        var bytes: [UInt8] = []
-        var ends: [Int] = []
-        for t in tokens where OpenSpeechModel.isText(t) && t < pieces.count {
-            bytes += pieces[t]
-            ends.append(bytes.count)
-        }
-        let start = bytes.firstIndex { $0 != 0x20 } ?? bytes.count
-        let text = String(decoding: bytes[start...], as: UTF8.self)
-        // นับ Character สะสมครั้งเดียว: แปลง byte offset → จำนวน Character (ท้าย token กลางตัวอักษรไม่ใช้)
-        var charCount: [Int: Int] = [:]
-        var offset = start
-        for (n, c) in text.enumerated() {
-            offset += c.utf8.count
-            charCount[offset] = n + 1
-        }
-        let trimmed = text.trimmingCharacters(in: .whitespaces)
-        let boundaries = ends.dropLast().compactMap { charCount[$0] }.filter { $0 <= trimmed.count }
-        return (trimmed, boundaries)
+    func decode(_ tokens: [Int]) -> String {
+        // 256–511 = byte เดี่ยว · 888 ขึ้นไป = คำ · ที่เหลือเป็น token ควบคุม
+        let bytes = tokens.filter { ((256..<512).contains($0) || $0 >= 888) && $0 < pieces.count }.flatMap { pieces[$0] }
+        return String(decoding: bytes, as: UTF8.self).trimmingCharacters(in: .whitespaces)
     }
 }
 
@@ -223,167 +206,6 @@ struct OpenSpeechOptions {
 
 final class OpenSpeechModel {
     static let sampleRate = 16000
-    static let files = (encoder: "encoder5.fp32.onnx", cross: "cross_kv3.int8.onnx",
-                        decoder: "dec_lean_argmax.int8.onnx", tokenizer: "tokenizer.model")
-
-    // ค่าจาก spec.json ของโมเดล
-    private static let layers = 6, heads: Int64 = 12, headDim: Int64 = 64
-    private static let maxPromptPos = 64, maxNewTokens = 448
-    private static let eot = 3
-    static func isText(_ id: Int) -> Bool { (256..<512).contains(id) || id >= 888 }
-
-    private let rt: OrtRuntime
-    private let encoder: OrtSession
-    private let cross: OrtSession
-    private let decoder: OrtSession
-    private let tokenizer: OpenSpeechTokenizer
-
-    init(directory: URL, runtimeLibrary: String, threads: Int) throws {
-        func path(_ name: String) -> String { directory.appendingPathComponent(name).path }
-        tokenizer = try OpenSpeechTokenizer(contentsOf: directory.appendingPathComponent(Self.files.tokenizer))
-        rt = try OrtRuntime(libraryPath: runtimeLibrary)
-        encoder = try OrtSession(rt, path: path(Self.files.encoder), threads: threads)
-        cross = try OrtSession(rt, path: path(Self.files.cross), threads: threads)
-        decoder = try OrtSession(rt, path: path(Self.files.decoder), threads: threads)
-    }
-
-    static func prompt(_ o: OpenSpeechOptions) -> [Int] {
-        let language: [Int]
-        switch o.language {
-        case "th": language = [18]
-        case "en": language = [19]
-        default: language = []
-        }
-        // sot, ภาษา, transcribe, itn (เขียนตัวเลขเป็นเลข), pnc/nopnc, notimestamps, nospeakerchange
-        return [2] + language + [12, 13, o.punctuation ? 15 : 16, 7, 9]
-    }
-
-    /// ถอดเสียง 16 kHz mono ไม่เกิน 30 วินาที · คืน nil ถ้าถูกยกเลิก
-    func transcribe(_ audio: [Float], options: OpenSpeechOptions,
-                    isCancelled: () -> Bool = { false }) throws -> (text: String, boundaries: [Int])? {
-        guard audio.count >= Self.sampleRate / 10 else { return ("", []) }
-        let encoded = try encoder.run([
-            ("audio", OrtTensor(rt, floats: audio, shape: [1, Int64(audio.count)])),
-            ("audio_lens", OrtTensor(rt, ints: [Int64(audio.count)], shape: [1])),
-        ], outputs: ["enc", "enc_lens"])
-        if isCancelled() { return nil }
-
-        let range = 0..<Self.layers
-        let crossNames = range.map { "cross_k\($0)" } + range.map { "cross_v\($0)" } + ["cross_add"]
-        let crossValues = try cross.run([("enc", encoded[0]), ("enc_lens", encoded[1])], outputs: crossNames)
-        let crossInputs = Array(zip(crossNames, crossValues))
-        // กันโมเดลพูดวนซ้ำ: เสียงสั้นไม่ควรได้ token มากเกินจริง
-        let limit = min(Self.maxNewTokens, 24 + audio.count * 20 / Self.sampleRate)
-
-        guard let tokens = try decode(crossInputs, options, limit: limit, isCancelled: isCancelled) else { return nil }
-        let result = tokenizer.decode(tokens)
-        // เสียงสั้นมากบางครั้งถูกตรวจเป็นภาษาจีน ซึ่งแอปไม่รองรับ — ถอดใหม่เป็นภาษาไทย
-        if options.language == nil, result.text.unicodeScalars.contains(where: { (0x4E00...0x9FFF).contains($0.value) }) {
-            var thai = options
-            thai.language = "th"
-            return try decode(crossInputs, thai, limit: limit, isCancelled: isCancelled).map(tokenizer.decode)
-        }
-        return result
-    }
-
-    private func decode(_ crossInputs: [(String, OrtTensor)], _ options: OpenSpeechOptions, limit: Int,
-                        isCancelled: () -> Bool) throws -> [Int]? {
-        let range = 0..<Self.layers
-        let pastNames = range.map { "past_k\($0)" } + range.map { "past_v\($0)" }
-        let outNames = ["next_ids"] + range.map { "present_k\($0)" } + range.map { "present_v\($0)" }
-        var past = try pastNames.map { _ in try OrtTensor(rt, floats: [], shape: [1, Self.heads, 0, Self.headDim]) }
-
-        func step(_ token: Int, position: Int) throws -> Int {
-            let out = try decoder.run([
-                ("tokens", OrtTensor(rt, ints: [Int64(token)], shape: [1, 1])),
-                ("pos", OrtTensor(rt, ints: [Int64(position)], shape: [1])),
-            ] + Array(zip(pastNames, past)) + crossInputs, outputs: outNames)
-            past = Array(out.dropFirst())
-            return try out[0].firstInt()
-        }
-
-        var next = Self.eot
-        for (i, token) in Self.prompt(options).enumerated() { next = try step(token, position: i) }
-        var tokens: [Int] = []
-        while next != Self.eot, tokens.count < limit {
-            if isCancelled() { return nil }
-            tokens.append(next)
-            next = try step(next, position: Self.maxPromptPos + tokens.count - 1)
-        }
-        return tokens
-    }
-}
-
-// MARK: - Audio
-
-enum OpenSpeechAudio {
-    static let maxWindow = 30 * OpenSpeechModel.sampleRate
-    private static let minWindow = 20 * OpenSpeechModel.sampleRate
-    private static let frame = OpenSpeechModel.sampleRate / 50 // 20 ms
-
-    private static func energies(_ audio: ArraySlice<Float>) -> [Float] {
-        stride(from: audio.startIndex, to: audio.endIndex, by: frame).map { start in
-            let s = audio[start..<min(start + frame, audio.endIndex)]
-            return s.reduce(0) { $0 + $1 * $1 } / Float(s.count)
-        }
-    }
-
-    /// จุดตัดเสียงที่ยาวเกิน 30 วินาที: ช่วง 200 ms ที่เงียบที่สุดระหว่างวินาทีที่ 20–30
-    static func cut(_ audio: [Float]) -> Int {
-        let e = energies(audio[minWindow..<maxWindow]), n = 10
-        var sum = e[..<n].reduce(0, +), best = sum, at = 0
-        for i in 1...(e.count - n) {
-            sum += e[i + n - 1] - e[i - 1]
-            if sum < best { best = sum; at = i }
-        }
-        return minWindow + (at + n / 2) * frame
-    }
-}
-
-/// สะสมเสียงของการพูดหนึ่งครั้ง · ถอดซ้ำเฉพาะช่วงท้าย (≤ 30 วินาที) เสียงยาวแบ่งถอดทีละช่วง
-/// append เรียกจาก thread ใดก็ได้ · transcribe ต้องเรียกทีละครั้ง (คิวเดียว)
-final class OpenSpeechUtterance {
-    private let options: OpenSpeechOptions
-    private let lock = NSLock()
-    private var samples: [Float] = []
-    private var closed = (text: "", boundaries: [Int]())
-
-    init(options: OpenSpeechOptions) { self.options = options }
-
-    func append(_ s: [Float]) { lock.lock(); samples += s; lock.unlock() }
-
-    private func snapshot() -> [Float] { lock.lock(); defer { lock.unlock() }; return samples }
-
-    func transcribe(with model: OpenSpeechModel,
-                    isCancelled: () -> Bool = { false }) throws -> (text: String, boundaries: [Int])? {
-        var audio = snapshot()
-        while audio.count > OpenSpeechAudio.maxWindow {
-            let cut = OpenSpeechAudio.cut(audio)
-            guard let part = try model.transcribe(Array(audio[..<cut]), options: options, isCancelled: isCancelled)
-            else { return nil }
-            closed = Self.join(closed, part)
-            lock.lock(); samples.removeFirst(cut); lock.unlock()
-            audio = snapshot()
-        }
-        guard let open = try model.transcribe(audio, options: options, isCancelled: isCancelled) else { return nil }
-        return Self.join(closed, open)
-    }
-
-    static func join(_ a: (text: String, boundaries: [Int]),
-                     _ b: (text: String, boundaries: [Int])) -> (text: String, boundaries: [Int]) {
-        if a.text.isEmpty { return b }
-        if b.text.isEmpty { return a }
-        let offset = a.text.count + 1
-        return (a.text + " " + b.text, a.boundaries + [a.text.count, offset] + b.boundaries.map { $0 + offset })
-    }
-}
-
-// MARK: - Streaming model
-
-/// รุ่น streaming (https://huggingface.co/VISAI-AI/visai-openspeech-streaming-flash-preview)
-/// ประมวลผลเสียงแต่ละช่วง 0.4 วินาทีครั้งเดียว และไม่แก้คำที่ออกมาแล้ว — ใช้พิมพ์ขณะพูด
-/// ขั้นตอนตาม DecSession ใน speech_server/stream.py ของ visai-openspeech-inference-server (Apache 2.0)
-final class OpenSpeechStreamingModel {
     static let files = (frontend: "frontend.fp32.onnx", encoder: "encoder_chunk_c5.int8.onnx",
                         cross: "dec_stream_cross.int8.onnx", decoder: "dec_stream_step.int8.onnx",
                         tokenizer: "tokenizer.model")
@@ -397,9 +219,9 @@ final class OpenSpeechStreamingModel {
         tokenizer = try OpenSpeechTokenizer(contentsOf: directory.appendingPathComponent(Self.files.tokenizer))
         rt = try OrtRuntime(libraryPath: runtimeLibrary)
         frontend = try OrtSession(rt, path: path(Self.files.frontend), threads: 1)
-        encoder = try OrtSession(rt, path: path(Self.files.encoder), threads: threads, spinning: false)
+        encoder = try OrtSession(rt, path: path(Self.files.encoder), threads: threads)
         cross = try OrtSession(rt, path: path(Self.files.cross), threads: 1)
-        decoder = try OrtSession(rt, path: path(Self.files.decoder), threads: threads, spinning: false)
+        decoder = try OrtSession(rt, path: path(Self.files.decoder), threads: threads)
     }
 }
 
@@ -422,7 +244,7 @@ final class OpenSpeechStream {
     private static let crossNames = ["k", "v"].flatMap { n in (0..<layers).map { "cross_\(n)\($0)" } }
     private static let decoderOutputs = ["next_ids"] + ["k", "v"].flatMap { n in (0..<layers).map { "present_\(n)\($0)" } }
 
-    private let model: OpenSpeechStreamingModel
+    private let model: OpenSpeechModel
     private let prompt: [Int]
 
     // mel: เก็บเสียงเฉพาะส่วนที่ frame ถัดไปยังต้องใช้
@@ -447,16 +269,27 @@ final class OpenSpeechStream {
     private var heardSpeech = false
     private var closedText = ""
 
-    init(model: OpenSpeechStreamingModel, options: OpenSpeechOptions) throws {
+    init(model: OpenSpeechModel, options: OpenSpeechOptions) throws {
         self.model = model
-        prompt = OpenSpeechModel.prompt(options)
+        prompt = Self.prompt(options)
         try resetEncoder()
         try resetDecoder()
     }
 
+    private static func prompt(_ o: OpenSpeechOptions) -> [Int] {
+        let language: [Int]
+        switch o.language {
+        case "th": language = [18]
+        case "en": language = [19]
+        default: language = []
+        }
+        // sot, ภาษา, transcribe, itn (เขียนตัวเลขเป็นเลข), pnc/nopnc, notimestamps, nospeakerchange
+        return [2] + language + [12, 13, o.punctuation ? 15 : 16, 7, 9]
+    }
+
     /// ข้อความทั้งหมดถึงตอนนี้ — มีแต่ต่อท้าย ไม่แก้ของเดิม
     var text: String {
-        var open = model.tokenizer.decode(tokens).text
+        var open = model.tokenizer.decode(tokens)
         while open.last == "\u{FFFD}" { open.removeLast() } // ตัวอักษรที่ยังมาไม่ครบ byte
         open.unicodeScalars.removeAll { (0x4E00...0x9FFF).contains($0.value) } // เสียงสั้นมากบางครั้งได้อักษรจีน
         return closedText.isEmpty ? open : open.isEmpty ? closedText : closedText + " " + open

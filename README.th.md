@@ -4,7 +4,7 @@
 
 [English](README.md) · **ภาษาไทย**
 
-Push-to-talk dictation บน menu bar ของ macOS รองรับภาษาไทยและอังกฤษ กดปุ่มค้างแล้วพูด ข้อความจะถูกพิมพ์ที่เคอร์เซอร์ในแอปที่ใช้อยู่ไปพร้อมกับที่พูด ใช้ Speech framework (`SFSpeechRecognizer`) ที่มากับระบบ **แบบบนเครื่องเป็นค่าเริ่มต้น** จึงใช้ได้โดยไม่ต้องต่อเน็ต และเสียงไม่ถูกส่งออกไปนอกเครื่อง ถ้าเป็น macOS รุ่นเก่าที่ไม่มีโมเดลภาษาไทยบนเครื่อง เลือกให้ใช้เซิร์ฟเวอร์ของ Apple แทนได้ ไม่มีเสียง feedback ตอนเริ่มหรือจบ
+Push-to-talk dictation บน menu bar ของ macOS รองรับภาษาไทยและอังกฤษ กดปุ่มค้างแล้วพูด ข้อความจะถูกพิมพ์ที่เคอร์เซอร์ในแอปที่ใช้อยู่ไปพร้อมกับที่พูด ใช้ [VISAI OpenSpeech](#visai-openspeech) เป็นค่าเริ่มต้น หรือเลือก Speech framework (`SFSpeechRecognizer`) ที่มากับ macOS ทั้งสองแบบ **ทำงานบนเครื่อง** จึงใช้ได้โดยไม่ต้องต่อเน็ต และเสียงไม่ถูกส่งออกไปนอกเครื่อง ถ้าเป็น macOS รุ่นเก่าที่ไม่มีโมเดลภาษาไทยบนเครื่อง เลือกให้ใช้เซิร์ฟเวอร์ของ Apple แทนได้ ไม่มีเสียง feedback ตอนเริ่มหรือจบ
 
 ## ความสามารถ
 - **Push-to-talk** ค่าเริ่มต้นคือ Option ซ้าย หรือเลือกปุ่ม modifier ฝั่งซ้ายหรือขวาก็ได้
@@ -12,7 +12,7 @@ Push-to-talk dictation บน menu bar ของ macOS รองรับภา�
 - **เครื่องหมายวรรคตอน** ใส่อัตโนมัติ และสั่งด้วยเสียงได้ เช่น "ย่อหน้าใหม่", "ไม้ยมก", "comma"
 - **เลือกภาษาอัตโนมัติ** ระหว่างไทยกับอังกฤษ หรือบังคับภาษาเดียว
 - **Offline เป็นค่าเริ่มต้น** ใช้โมเดลบนเครื่อง จะใช้เซิร์ฟเวอร์ของ Apple ก็ต่อเมื่อเปิดไว้ และเฉพาะภาษาที่ไม่มีโมเดลบนเครื่อง
-- **เลือกโมเดลเสียงได้** ระหว่าง macOS Speech กับ [VISAI OpenSpeech](#visai-openspeech) สำหรับไทยและอังกฤษ (ทำงานบนเครื่องเหมือนกัน)
+- **เลือกโมเดลเสียงได้** ระหว่าง [VISAI OpenSpeech](#visai-openspeech) (ค่าเริ่มต้น) กับ macOS Speech ทำงานบนเครื่องทั้งคู่
 - **คลื่นเสียง** จากไมค์ขึ้นด้านล่างกลางจอขณะพูด
 - **เปิดอัตโนมัติเมื่อ login**
 
@@ -46,7 +46,7 @@ Push-to-talk dictation บน menu bar ของ macOS รองรับภา�
   - มือขวา: Right Option, Right Command, Right Control, Right Shift
 
   ถ้าใช้ Fn ให้ตั้ง System Settings → Keyboard → "Press 🌐 key to" เป็น "Do Nothing"
-- **Speech Model** — **macOS Speech** (ค่าเริ่มต้น) หรือ **VISAI OpenSpeech** (ดู[ด้านล่าง](#visai-openspeech))
+- **Speech Model** — **VISAI OpenSpeech** (ค่าเริ่มต้น ดู[ด้านล่าง](#visai-openspeech)) หรือ **macOS Speech**
 - **Language**
   - **Automatic (Thai / English)** — ถอดสดด้วยภาษาที่ตรวจพบล่าสุด ถ้า confidence < 0.6 จะถอดเสียงเดิมซ้ำด้วยอีกภาษาแล้วเลือกผลที่ confidence สูงกว่า
     (Speech บนเครื่องรันสองภาษาพร้อมกันไม่ได้ จึงต้องทำทีละรอบ เมื่อสลับภาษาจะช้าขึ้นเล็กน้อย)
@@ -88,20 +88,15 @@ macOS บางรุ่นที่เก่ากว่าไม่มีโ�
 - ระหว่างใช้งาน บรรทัดสถานะจะขึ้นว่า `Cloud: Thai`
 
 ## VISAI OpenSpeech
-[VISAI OpenSpeech](https://huggingface.co/VISAI-AI/visai-openspeech-offline-flash-preview) เป็นโมเดลเปิดสำหรับไทย อังกฤษ และจีน โดย VISAI AI (research preview) มีสองแบบในเมนู **Speech Model** แอปจะถามก่อนดาวน์โหลด (ครั้งเดียว) แล้วสลับไปใช้ให้เมื่อพร้อม
-
-| | ข้อความขึ้น | ดาวน์โหลด | หมายเหตุ |
-|---|---|---|---|
-| **Live** | ขณะพูด | ราว 410 MB | ไม่ย้อนแก้คำที่พิมพ์ไปแล้ว ใช้ CPU น้อย |
-| **After Release** | ตอนปล่อยปุ่ม | ราว 1.2 GB | แม่นกว่าเล็กน้อย ใช้หน่วยความจำราว 1.5 GB ขณะเลือกใช้ |
-
+[VISAI OpenSpeech](https://huggingface.co/VISAI-AI/visai-openspeech-streaming-flash-preview) เป็นโมเดลเปิดสำหรับไทย อังกฤษ และจีน โดย VISAI AI (research preview) เป็นค่าเริ่มต้นของแอป เปิดครั้งแรกแอปจะถามเพื่อดาวน์โหลดโมเดล (ราว 410 MB ครั้งเดียว) ระหว่างรอหรือถ้าไม่โหลดจะใช้ macOS Speech เปลี่ยนได้ทุกเมื่อที่เมนู **Speech Model**
+- พิมพ์ขณะพูด และไม่ย้อนแก้คำที่พิมพ์ไปแล้ว
 - รันบนเครื่องด้วย ONNX Runtime หลังดาวน์โหลดแล้วไม่ต้องต่อเน็ต และเสียงไม่ถูกส่งออกจากเครื่อง
 - ถอดไทยปนอังกฤษได้ในรอบเดียว เขียนตัวเลขเป็นเลข และไม่ต้องใช้สิทธิ์ Speech Recognition หรือโมเดล Dictation ของ macOS
 - ต้องใช้ macOS 13.4 ขึ้นไป
 - คำสั่งเสียงภาษาไทยใช้ได้ ส่วนคำสั่งภาษาอังกฤษ ("comma", "new line" ฯลฯ) เป็นความสามารถของ macOS Speech จึงใช้ไม่ได้
-- ลบโมเดลได้ที่ **Speech Model → Remove Model…** (เก็บอยู่ที่ `~/Library/Application Support/MacPTTT`)
+- ลบโมเดลได้ที่ **Speech Model → Remove VISAI OpenSpeech Model…** (เก็บอยู่ที่ `~/Library/Application Support/MacPTTT`)
 
-เครดิต: VISAI OpenSpeech โดย VISAI AI, [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/) — รุ่น int8 แปลงโดย [PyThaiNLP](https://huggingface.co/pythainlp) (Live ทั้งหมดยกเว้น front end และ decoder ของ After Release)
+เครดิต: VISAI OpenSpeech โดย VISAI AI, [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/) — รุ่น int8 แปลงโดย [PyThaiNLP](https://huggingface.co/pythainlp)
 
 ## Build จากซอร์สโค้ด
 ต้องมี Xcode หรือ Command Line Tools (`xcode-select --install`)

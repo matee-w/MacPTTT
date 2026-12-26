@@ -35,7 +35,7 @@ SOURCES=(Sources/main.swift Sources/OpenSpeech.swift)
 
 if [[ "$MODE" == "--transcribe" ]]; then
     swiftc "${SWIFT_FLAGS[@]}" Tools/transcribe/main.swift Sources/OpenSpeech.swift -o transcribe
-    echo "Built ./transcribe  (รัน: ./transcribe ~/Library/Application\ Support/MacPTTT/OpenSpeech $ORT_LIB file.wav)"
+    echo "Built ./transcribe  (รัน: ./transcribe ~/Library/Application\ Support/MacPTTT/OpenSpeechStreaming $ORT_LIB file.wav)"
     exit 0
 fi
 
