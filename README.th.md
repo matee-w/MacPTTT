@@ -111,7 +111,7 @@ swift Tools/make-icon.swift   # สร้าง Resources/AppIcon.icns ใหม
 
 การ build ครั้งแรกจะดาวน์โหลด ONNX Runtime (MIT) ไว้ใน `vendor/`
 
-> แอปเซ็นแบบ ad-hoc ทุกครั้งที่ build ใหม่ macOS จะมองเป็นแอปใหม่ ต้องลบ MacPTTT ออกจากรายการ Accessibility แล้วเพิ่มใหม่
+> รัน `./build.sh --setup-signing` หนึ่งครั้งก่อน build คำสั่งนี้สร้าง cert แบบ self-signed ไว้ใน keychain และ build ครั้งต่อๆ ไปจะเซ็นด้วย cert เดิม สิทธิ์ Accessibility จึงไม่หลุด ถ้าไม่ทำ แอปจะเซ็นแบบ ad-hoc และ macOS จะมองเป็นแอปใหม่ทุกครั้งที่ build ต้องลบ MacPTTT ออกจากรายการ Accessibility แล้วเพิ่มใหม่ (หลังตั้งค่า cert ครั้งแรกก็ต้องทำอีกหนึ่งครั้ง)
 
 ## ปรับแต่ง (`Sources/main.swift` → `Config`)
 - `autoAcceptConfidence` — เกณฑ์ที่โหมด Automatic ยอมรับภาษาแรกโดยไม่ลองภาษาอื่น

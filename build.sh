@@ -3,6 +3,7 @@
 #   ./build.sh            build สำหรับเครื่องนี้
 #   ./build.sh --install  build + ติดตั้งลง /Applications + เปิดแอป
 #   ./build.sh --transcribe  build ./transcribe (ทดสอบ VISAI OpenSpeech กับไฟล์ WAV)
+#   ./build.sh --setup-signing  สร้าง cert สำหรับเซ็น (ทำครั้งเดียว) — build ใหม่แล้วสิทธิ์ Accessibility ไม่หลุด
 #   ./build.sh --dist     build universal (Apple Silicon + Intel) + สร้าง dist/MacPTTT-<version>.dmg
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -10,6 +11,45 @@ cd "$(dirname "$0")"
 MODE="${1:-}"
 NAME="MacPTTT"
 MIN_OS="13.0"
+CERT_NAME="MacPTTT Self-Signed"
+
+# SHA-1 ของ cert ใน keychain (ว่าง = ยังไม่ได้สร้าง)
+signing_identity() {
+    security find-identity -p codesigning | awk -v name="\"$CERT_NAME\"" 'index($0, name) && !id { id = $2 } END { print id }'
+}
+
+if [[ "$MODE" == "--setup-signing" ]]; then
+    if [[ -n "$(signing_identity)" ]]; then
+        echo "Already set up: \"$CERT_NAME\" is in your keychain."
+        exit 0
+    fi
+    TMP="$(mktemp -d)"
+    trap 'rm -rf "$TMP"' EXIT
+    cat > "$TMP/cert.conf" <<EOF
+[req]
+prompt = no
+distinguished_name = dn
+x509_extensions = ext
+[dn]
+CN = $CERT_NAME
+[ext]
+basicConstraints = critical,CA:false
+keyUsage = critical,digitalSignature
+extendedKeyUsage = critical,codeSigning
+EOF
+    # ใช้ openssl ของระบบ: p12 จาก OpenSSL 3 (Homebrew) import เข้า keychain ไม่ได้
+    /usr/bin/openssl req -x509 -newkey rsa:2048 -nodes -sha256 -days 7300 -config "$TMP/cert.conf" \
+        -keyout "$TMP/key.pem" -out "$TMP/cert.pem" 2>/dev/null
+    PASS="$(/usr/bin/openssl rand -hex 16)"
+    /usr/bin/openssl pkcs12 -export -name "$CERT_NAME" -inkey "$TMP/key.pem" -in "$TMP/cert.pem" \
+        -out "$TMP/cert.p12" -passout "pass:$PASS"
+    security import "$TMP/cert.p12" -P "$PASS" -T /usr/bin/codesign >/dev/null
+    echo "Testing the certificate. If macOS asks, enter your login password and click Always Allow."
+    cp /bin/ls "$TMP/test"
+    codesign --force --sign "$(signing_identity)" "$TMP/test"
+    echo "Created \"$CERT_NAME\" in your keychain. Next: ./build.sh --install"
+    exit 0
+fi
 
 # ONNX Runtime (MIT) สำหรับ VISAI OpenSpeech — ดาวน์โหลดครั้งแรกครั้งเดียวไว้ใน vendor/
 ORT_VERSION="1.23.2"
@@ -65,10 +105,17 @@ else
     lipo -thin "$(uname -m)" "$ORT_LIB" -output "$LIB"
 fi
 
-echo "Signing (ad-hoc)…"
+# cert เดิมทุกครั้ง = macOS เห็นเป็นแอปเดิม สิทธิ์จึงไม่หลุด · ad-hoc = แอปใหม่ทุก build
+IDENTITY="$(signing_identity)"
+if [[ -n "$IDENTITY" ]]; then
+    echo "Signing with \"$CERT_NAME\"…"
+else
+    IDENTITY="-"
+    echo "Signing (ad-hoc)… run ./build.sh --setup-signing once to keep Accessibility permission between builds"
+fi
 xattr -cr "$APP"
-codesign --force --sign - "$LIB"
-codesign --force --sign - "$APP"
+codesign --force --timestamp=none --sign "$IDENTITY" "$LIB"
+codesign --force --timestamp=none --sign "$IDENTITY" "$APP"
 codesign --verify "$APP"
 
 # สำเนาไว้ในโฟลเดอร์โปรเจกต์ด้วย (การติดตั้ง/แจกจ่ายใช้ตัวที่เซ็นในโฟลเดอร์ชั่วคราว)

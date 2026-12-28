@@ -110,7 +110,7 @@ swift Tools/make-icon.swift   # regenerate Resources/AppIcon.icns
 
 The first build downloads ONNX Runtime (MIT) into `vendor/`.
 
-> The app is ad-hoc signed, so macOS treats every rebuild as a new app. Remove MacPTTT from the Accessibility list and add it again after each rebuild.
+> Run `./build.sh --setup-signing` once before building. It creates a self-signed certificate in your keychain, and every later build is signed with it, so macOS keeps the Accessibility permission. Without it the app is ad-hoc signed and macOS treats every rebuild as a new app: remove MacPTTT from the Accessibility list and add it again each time (also once after setting up the certificate).
 
 ## Configuration (`Sources/main.swift` → `Config`)
 - `autoAcceptConfidence`: confidence at which Automatic mode accepts the first language without trying the other

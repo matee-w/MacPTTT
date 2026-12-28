@@ -1304,6 +1304,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let downloadItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
     private let removeModelItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
     private let downloader = OpenSpeechDownloader()
+    private var warnedAccessibility = false
     private let punctuationMenu = NSMenu()
     private let liveItem = NSMenuItem(title: "Type While Speaking", action: nil, keyEquivalent: "")
     private let autoPunctItem = NSMenuItem(title: "Automatic Punctuation", action: nil, keyEquivalent: "")
@@ -1648,7 +1649,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             // ไม่ใช้ Speech framework จึงไม่ต้องมีสิทธิ์ Speech หรือโมเดลของ macOS
             statusMenuItem.title = "VISAI OpenSpeech · Offline · Mic \(mark(micOK)) · Accessibility \(mark(axOK))"
             modelItem.isHidden = true
-            if dictator.state == .idle { setIcon(.idle) }
+            if dictator.state == .idle { setIcon(axOK ? .idle : .unavailable) }
             return
         }
         let cloud = OnDevice.wanted.filter(OnDevice.usesCloud)
@@ -1661,7 +1662,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         modelItem.title = Settings.allowCloud
             ? "⚠︎ \(names): no on-device model and Apple servers unreachable — Open Dictation Settings…"
             : "⚠︎ No on-device model for \(names) — Open Dictation Settings…"
-        if dictator.state == .idle { setIcon(Settings.candidates.isEmpty ? .unavailable : .idle) }
+        if dictator.state == .idle { setIcon(Settings.candidates.isEmpty || !axOK ? .unavailable : .idle) }
+    }
+
+    /// ไม่มีสิทธิ์ = พิมพ์ไม่ออกโดยไม่มี error — เตือนครั้งเดียวต่อการเปิดแอป เพราะปุ่มพูดใช้เป็นคีย์ลัดด้วย
+    private func warnAccessibility() {
+        guard !warnedAccessibility else { return }
+        warnedAccessibility = true
+        let alert = NSAlert()
+        alert.messageText = "MacPTTT needs Accessibility permission to type"
+        alert.informativeText = """
+            Turn on MacPTTT in System Settings → Privacy & Security → Accessibility, then quit and reopen MacPTTT.
+
+            If you just updated and it is already on, remove MacPTTT from the list with −, then add it again with +.
+            """
+        alert.addButton(withTitle: "Open Accessibility Settings")
+        alert.addButton(withTitle: "Later")
+        NSApp.activate(ignoringOtherApps: true)
+        if alert.runModal() == .alertFirstButtonReturn { openAccessibility() }
     }
 
     @objc private func openAccessibility() {
@@ -1722,6 +1740,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // MARK: Push-to-talk
 
     private func begin() {
+        guard AXIsProcessTrusted() else {
+            keyIsDown = false
+            setIcon(.unavailable)
+            // async: ไม่เปิดหน้าต่างค้างอยู่ใน event handler
+            DispatchQueue.main.async { self.warnAccessibility() }
+            return
+        }
         cancelled = false
         pressedAt = Date()
         pressToken += 1
